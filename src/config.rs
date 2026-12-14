@@ -263,10 +263,6 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 /// A change to the config file made from inside the app.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
-)]
 pub enum Edit<'a> {
     /// Set `active_model` (empty string = none).
     SetActive(&'a str),
@@ -288,10 +284,6 @@ pub enum Edit<'a> {
 /// kept. Only the affected values change: comments, formatting and unknown
 /// properties stay as they are. The result is validated before anything is
 /// written, and the file is replaced atomically with `0600` permissions.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
-)]
 pub fn save_edits(path: &Path, edits: &[Edit]) -> Result<Config, ConfigError> {
     let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         action: "could not read",
@@ -312,10 +304,6 @@ pub fn save_edits(path: &Path, edits: &[Edit]) -> Result<Config, ConfigError> {
 }
 
 /// Apply `edits` to config text, keeping comments and formatting.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
-)]
 pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
     use jsonc_parser::cst::{CstInputValue, CstRootNode};
 
@@ -386,10 +374,6 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
 }
 
 /// The known fields of a model entry in file order; `None` = not set.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
-)]
 fn model_fields(m: &ModelConfig) -> Vec<(&'static str, Option<jsonc_parser::cst::CstInputValue>)> {
     use jsonc_parser::cst::CstInputValue;
     let s = |v: &Option<String>| v.as_deref().map(CstInputValue::from);
@@ -425,10 +409,6 @@ fn validated(path: &Path, text: &str) -> Result<Config, ConfigError> {
 
 /// Atomically replace `path` (following symlinks) with `contents`: write a
 /// private temp file next to it, then rename it over the original.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
-)]
 fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let target = fs::canonicalize(path)?;
     let dir = target.parent().unwrap_or(Path::new("."));

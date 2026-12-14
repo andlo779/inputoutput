@@ -1,6 +1,7 @@
 //! Chat session (in-memory history), Ctrl+C handling and the line-based REPL.
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,8 +9,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
 use crate::client::{Client, ClientError, Message, Role};
-use crate::config::ModelConfig;
+use crate::config::{self, Config, Edit, ModelConfig};
 use crate::input::{Input, InputSource};
+use crate::wizard::{self, Ui};
 
 /// Conversation history for the current session only.
 #[derive(Debug, Default)]
@@ -102,7 +104,12 @@ pub struct Interrupts {
 
 impl Interrupts {
     /// Install the Ctrl+C handler on `rt`.
-    pub fn install(rt: &Runtime) -> Self {
+    ///
+    /// `quit_when_idle`: quit on Ctrl+C while no reply or wizard is running.
+    /// Use it only for piped input. In a terminal the line editor reads
+    /// Ctrl+C as a key, so a signal there can only be a late one from a
+    /// wizard prompt that was just cancelled; quitting on it would be wrong.
+    pub fn install(rt: &Runtime, quit_when_idle: bool) -> Self {
         let (tx, rx) = watch::channel(0u64);
         let replying = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&replying);
@@ -110,8 +117,7 @@ impl Interrupts {
             while tokio::signal::ctrl_c().await.is_ok() {
                 if flag.load(Ordering::SeqCst) {
                     tx.send_modify(|n| *n += 1);
-                } else {
-                    // At the prompt: behave like a normal Ctrl+C and quit.
+                } else if quit_when_idle {
                     // Use stderr: the REPL holds the stdout lock while it
                     // waits for input, so println! would block forever.
                     eprintln!();
@@ -138,13 +144,15 @@ impl Interrupts {
         (tx, me)
     }
 
-    /// Start of a reply: forget earlier interrupts and route Ctrl+C here.
-    fn begin(&mut self) {
+    /// Route Ctrl+C to the app (stop a reply / cancel a wizard) instead of
+    /// quitting, and forget earlier interrupts.
+    fn capture(&mut self) {
         self.rx.borrow_and_update();
         self.replying.store(true, Ordering::SeqCst);
     }
 
-    fn end(&self) {
+    /// Ctrl+C quits again.
+    fn release(&self) {
         self.replying.store(false, Ordering::SeqCst);
     }
 
@@ -161,6 +169,10 @@ pub enum Command {
     Exit,
     Clear,
     Help,
+    AddModel,
+    /// Optional model name given after the command.
+    EditModel(Option<String>),
+    RemoveModel(Option<String>),
     Unknown(String),
 }
 
@@ -171,24 +183,30 @@ pub fn parse_command(line: &str) -> Option<Command> {
     if line.contains('\n') {
         return None;
     }
-    let name = line
-        .strip_prefix('/')?
-        .split_whitespace()
-        .next()
-        .unwrap_or("");
+    let rest = line.strip_prefix('/')?;
+    let (name, arg) = match rest.split_once(char::is_whitespace) {
+        Some((name, arg)) => (name, Some(arg.trim().to_string()).filter(|a| !a.is_empty())),
+        None => (rest, None),
+    };
     Some(match name {
         "exit" | "quit" => Command::Exit,
         "clear" => Command::Clear,
         "help" => Command::Help,
+        "add-model" => Command::AddModel,
+        "edit-model" => Command::EditModel(arg),
+        "remove-model" => Command::RemoveModel(arg),
         _ => Command::Unknown(line.to_string()),
     })
 }
 
 pub const HELP: &str = "\
 Commands:
-  /clear   start a new conversation
-  /help    show this help
-  /exit    quit (or press Ctrl+D)
+  /add-model            add a model connection (wizard)
+  /edit-model [name]    change a model connection
+  /remove-model [name]  remove a model connection
+  /clear                start a new conversation
+  /help                 show this help
+  /exit                 quit (or press Ctrl+D)
 
 Keys:
   Enter                 send
@@ -196,20 +214,25 @@ Keys:
   Alt+Enter, Ctrl+J     new line (every terminal)
   \\ then Enter          continue on the next line
   Up / Down             move between lines, recall earlier inputs
-  Ctrl+C                stop the current reply / clear the input";
+  Ctrl+C                stop the current reply / clear the input / cancel a wizard";
 
-pub fn prompt(model: &ModelConfig) -> String {
-    format!("[{}] ❯ ", model.name)
+pub fn prompt(model: Option<&ModelConfig>) -> String {
+    match model {
+        Some(m) => format!("[{}] ❯ ", m.name),
+        None => "[no model] ❯ ".to_string(),
+    }
 }
 
 pub struct Repl<'a> {
     pub rt: &'a Runtime,
     pub client: &'a Client,
-    pub model: &'a ModelConfig,
-    pub api_key: Option<String>,
+    pub config: Config,
+    pub config_path: PathBuf,
     /// Show the "thinking…" indicator (only on a real terminal).
     pub interactive: bool,
     pub interrupts: Interrupts,
+    /// Prompts for the wizard; `None` when not running in a terminal.
+    pub ui: Option<Box<dyn Ui>>,
 }
 
 impl Repl<'_> {
@@ -217,7 +240,7 @@ impl Repl<'_> {
     pub fn run(&mut self, mut input: impl InputSource, mut out: impl Write) -> io::Result<()> {
         let mut session = Session::new();
         loop {
-            let text = match input.read(&prompt(self.model), &mut out)? {
+            let text = match input.read(&prompt(self.config.active()), &mut out)? {
                 Input::Text(text) => text,
                 Input::Interrupted => continue,
                 Input::Eof => return Ok(()),
@@ -234,6 +257,11 @@ impl Repl<'_> {
                     writeln!(out, "Conversation cleared.")?;
                 }
                 Some(Command::Help) => writeln!(out, "{HELP}")?,
+                Some(Command::AddModel) => self.wizard(&mut out, Self::add_model, None)?,
+                Some(Command::EditModel(name)) => self.wizard(&mut out, Self::edit_model, name)?,
+                Some(Command::RemoveModel(name)) => {
+                    self.wizard(&mut out, Self::remove_model, name)?
+                }
                 Some(Command::Unknown(cmd)) => {
                     writeln!(out, "Unknown command: {cmd} (type /help)")?;
                 }
@@ -244,6 +272,11 @@ impl Repl<'_> {
 
     /// Stream one reply to `out`; Ctrl+C stops it.
     fn reply(&mut self, session: &mut Session, text: &str, out: &mut impl Write) -> io::Result<()> {
+        let Some(model) = self.config.active() else {
+            return writeln!(out, "No model selected. Add one with /add-model.\n");
+        };
+        let api_key = model.api_key();
+
         let mut indicator = self.interactive;
         if indicator {
             write!(out, "thinking…")?;
@@ -252,11 +285,11 @@ impl Repl<'_> {
 
         let mut write_err = None;
         let mut ends_with_newline = true;
-        self.interrupts.begin();
+        self.interrupts.capture();
         let result = self.rt.block_on(session.send(
             self.client,
-            self.model,
-            self.api_key.as_deref(),
+            model,
+            api_key.as_deref(),
             text,
             |delta| {
                 if write_err.is_some() {
@@ -275,7 +308,7 @@ impl Repl<'_> {
             },
             self.interrupts.next(),
         ));
-        self.interrupts.end();
+        self.interrupts.release();
         if let Some(e) = write_err {
             return Err(e);
         }
@@ -292,6 +325,205 @@ impl Repl<'_> {
             Err(e) => writeln!(out, "error: {e}\n"),
         }
     }
+
+    /// Run a wizard step with Ctrl+C routed to "cancel" instead of "quit".
+    /// The step returns the edits to save and a message to show.
+    fn wizard(
+        &mut self,
+        out: &mut impl Write,
+        step: fn(&Config, &mut dyn Ui, Option<String>) -> io::Result<WizardResult>,
+        arg: Option<String>,
+    ) -> io::Result<()> {
+        let Some(ui) = self.ui.as_mut() else {
+            return writeln!(out, "This command needs an interactive terminal.");
+        };
+        self.interrupts.capture();
+        let result = step(&self.config, ui.as_mut(), arg);
+        self.interrupts.release();
+
+        let (edits, done) = match result? {
+            WizardResult::Cancelled => return writeln!(out, "Cancelled, nothing changed.\n"),
+            WizardResult::Message(msg) => return writeln!(out, "{msg}\n"),
+            WizardResult::Save { edits, done } => (edits, done),
+        };
+        let edits: Vec<Edit> = edits.iter().map(OwnedEdit::as_edit).collect();
+        match config::save_edits(&self.config_path, &edits) {
+            Ok(config) => {
+                self.config = config;
+                writeln!(out, "{done}")?;
+                writeln!(out, "Saved to {}.\n", self.config_path.display())
+            }
+            Err(e) => writeln!(out, "error: {e}\nNothing was changed.\n"),
+        }
+    }
+
+    fn add_model(config: &Config, ui: &mut dyn Ui, _: Option<String>) -> io::Result<WizardResult> {
+        let taken: Vec<&str> = config.models.iter().map(|m| m.name.as_str()).collect();
+        let Some(model) = wizard::ask_model(ui, None, &taken)? else {
+            return Ok(WizardResult::Cancelled);
+        };
+        let switch = match config.active() {
+            None => true,
+            Some(_) => match ui.confirm(&format!("Switch to \"{}\" now?", model.name), true)? {
+                Some(answer) => answer,
+                None => return Ok(WizardResult::Cancelled),
+            },
+        };
+        let mut done = format!("Added \"{}\".", model.name);
+        let mut edits = vec![OwnedEdit::Add(model.clone())];
+        if switch {
+            done.push_str(&format!(" Now using \"{}\".", model.name));
+            edits.push(OwnedEdit::SetActive(model.name));
+        }
+        Ok(WizardResult::Save { edits, done })
+    }
+
+    fn edit_model(
+        config: &Config,
+        ui: &mut dyn Ui,
+        arg: Option<String>,
+    ) -> io::Result<WizardResult> {
+        let Some(old) = pick(config, ui, arg, "Which model do you want to change?")? else {
+            return Ok(WizardResult::Cancelled);
+        };
+        let old = match old {
+            Picked::Model(m) => m,
+            Picked::Message(msg) => return Ok(WizardResult::Message(msg)),
+        };
+        let taken: Vec<&str> = config
+            .models
+            .iter()
+            .map(|m| m.name.as_str())
+            .filter(|n| *n != old.name)
+            .collect();
+        let Some(new) = wizard::ask_model(ui, Some(old), &taken)? else {
+            return Ok(WizardResult::Cancelled);
+        };
+        let mut edits = vec![OwnedEdit::Update {
+            name: old.name.clone(),
+            model: new.clone(),
+        }];
+        if config.active_model == old.name && new.name != old.name {
+            edits.push(OwnedEdit::SetActive(new.name.clone()));
+        }
+        Ok(WizardResult::Save {
+            edits,
+            done: format!("Updated \"{}\".", new.name),
+        })
+    }
+
+    fn remove_model(
+        config: &Config,
+        ui: &mut dyn Ui,
+        arg: Option<String>,
+    ) -> io::Result<WizardResult> {
+        let Some(picked) = pick(config, ui, arg, "Which model do you want to remove?")? else {
+            return Ok(WizardResult::Cancelled);
+        };
+        let model = match picked {
+            Picked::Model(m) => m,
+            Picked::Message(msg) => return Ok(WizardResult::Message(msg)),
+        };
+        if ui.confirm(&format!("Remove \"{}\"?", model.name), false)? != Some(true) {
+            return Ok(WizardResult::Cancelled);
+        }
+        let mut edits = vec![OwnedEdit::Remove(model.name.clone())];
+        let mut done = format!("Removed \"{}\".", model.name);
+        if config.active_model == model.name {
+            let others: Vec<String> = config
+                .models
+                .iter()
+                .filter(|m| m.name != model.name)
+                .map(|m| m.name.clone())
+                .collect();
+            if others.is_empty() {
+                edits.push(OwnedEdit::SetActive(String::new()));
+                done.push_str(" No models left; add one with /add-model.");
+            } else {
+                let Some(i) = ui.select(
+                    "It was the active model. Which one do you want to use now?",
+                    &others,
+                    0,
+                )?
+                else {
+                    return Ok(WizardResult::Cancelled);
+                };
+                done.push_str(&format!(" Now using \"{}\".", others[i]));
+                edits.push(OwnedEdit::SetActive(others[i].clone()));
+            }
+        }
+        Ok(WizardResult::Save { edits, done })
+    }
+}
+
+pub enum WizardResult {
+    Cancelled,
+    /// Nothing to save, just tell the user something.
+    Message(String),
+    Save {
+        edits: Vec<OwnedEdit>,
+        done: String,
+    },
+}
+
+/// Owned version of [`Edit`], so a wizard step can return it.
+pub enum OwnedEdit {
+    SetActive(String),
+    Add(ModelConfig),
+    Update { name: String, model: ModelConfig },
+    Remove(String),
+}
+
+impl OwnedEdit {
+    fn as_edit(&self) -> Edit<'_> {
+        match self {
+            OwnedEdit::SetActive(n) => Edit::SetActive(n),
+            OwnedEdit::Add(m) => Edit::AddModel(m),
+            OwnedEdit::Update { name, model } => Edit::UpdateModel { name, model },
+            OwnedEdit::Remove(n) => Edit::RemoveModel(n),
+        }
+    }
+}
+
+enum Picked<'c> {
+    Model(&'c ModelConfig),
+    Message(String),
+}
+
+/// The model named `arg`, or one chosen from a list. `None` = cancelled.
+fn pick<'c>(
+    config: &'c Config,
+    ui: &mut dyn Ui,
+    arg: Option<String>,
+    question: &str,
+) -> io::Result<Option<Picked<'c>>> {
+    if config.models.is_empty() {
+        return Ok(Some(Picked::Message(
+            "No models configured. Add one with /add-model.".into(),
+        )));
+    }
+    if let Some(name) = arg {
+        return Ok(Some(match config.models.iter().find(|m| m.name == name) {
+            Some(m) => Picked::Model(m),
+            None => Picked::Message(format!(
+                "No model named \"{name}\". Models: {}",
+                names(config).join(", ")
+            )),
+        }));
+    }
+    let items = names(config);
+    let default = config
+        .models
+        .iter()
+        .position(|m| m.name == config.active_model)
+        .unwrap_or(0);
+    Ok(ui
+        .select(question, &items, default)?
+        .map(|i| Picked::Model(&config.models[i])))
+}
+
+fn names(config: &Config) -> Vec<String> {
+    config.models.iter().map(|m| m.name.clone()).collect()
 }
 
 #[cfg(test)]
@@ -372,6 +604,16 @@ mod tests {
         );
         assert_eq!(parse_command("hello /exit"), None);
         assert_eq!(parse_command("/exit\nand more text"), None);
+        assert_eq!(parse_command("/add-model"), Some(Command::AddModel));
+        assert_eq!(parse_command("/edit-model"), Some(Command::EditModel(None)));
+        assert_eq!(
+            parse_command("/edit-model  my model "),
+            Some(Command::EditModel(Some("my model".into())))
+        );
+        assert_eq!(
+            parse_command("/remove-model x"),
+            Some(Command::RemoveModel(Some("x".into())))
+        );
     }
 
     #[tokio::test]
@@ -467,10 +709,14 @@ mod tests {
         Repl {
             rt,
             client,
-            model: m,
-            api_key: None,
+            config: Config {
+                active_model: m.name.clone(),
+                models: vec![m.clone()],
+            },
+            config_path: PathBuf::from("/nonexistent/config.jsonc"),
             interactive: false,
             interrupts,
+            ui: None,
         }
     }
 
@@ -542,5 +788,244 @@ mod tests {
             .run(PlainInput(&b""[..]), &mut out)
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "[mock] ❯ \n");
+    }
+
+    // ----- wizard commands -----
+
+    use crate::wizard::testing::{A, ScriptedUi};
+
+    const TWO_MODELS: &str = r#"{
+  // keep me
+  "active_model": "a",
+  "models": [
+    { "name": "a", "base_url": "http://127.0.0.1:9/v1", "model": "ma" }, // first
+    { "name": "b", "base_url": "http://127.0.0.1:9/v1", "model": "mb" }
+  ]
+}
+"#;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        rt: Runtime,
+        client: Client,
+    }
+
+    impl Fixture {
+        fn new(text: &str) -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("config.jsonc");
+            std::fs::write(&path, text).unwrap();
+            Self {
+                _dir: dir,
+                path,
+                rt: Runtime::new().unwrap(),
+                client: Client::new().unwrap(),
+            }
+        }
+
+        /// Run the REPL on `input` with scripted wizard answers; returns
+        /// the output.
+        fn run(&self, input: &str, answers: Vec<A>) -> String {
+            let (_tx, interrupts) = Interrupts::manual();
+            let mut repl = Repl {
+                rt: &self.rt,
+                client: &self.client,
+                config: config::load(&self.path).unwrap(),
+                config_path: self.path.clone(),
+                interactive: false,
+                interrupts,
+                ui: Some(Box::new(ScriptedUi::new(answers))),
+            };
+            let mut out = Vec::new();
+            repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.path).unwrap()
+        }
+
+        fn config(&self) -> Config {
+            config::load(&self.path).unwrap()
+        }
+    }
+
+    #[test]
+    fn add_model_on_empty_config_switches_and_chats() {
+        let fx = Fixture::new("{}");
+        let server = fx.rt.block_on(echo_server());
+        let url: &'static str = Box::leak(server.uri().into_boxed_str());
+        let out = fx.run(
+            "/add-model\nhi\n",
+            vec![
+                A::Text("local"),
+                A::Text(url),
+                A::Text("llama"),
+                A::Pick(2), // no key
+                A::Text(""),
+                A::Text(""),
+                A::Yes, // save
+            ],
+        );
+        assert!(
+            out.contains("Added \"local\". Now using \"local\"."),
+            "{out}"
+        );
+        assert!(out.contains("[local] ❯ reply 1"), "{out}");
+        let cfg = fx.config();
+        assert_eq!(cfg.active().unwrap().model, "llama");
+    }
+
+    #[test]
+    fn add_model_asks_before_switching() {
+        let fx = Fixture::new(TWO_MODELS);
+        let out = fx.run(
+            "/add-model\n",
+            vec![
+                A::Text("c"),
+                A::Text("http://127.0.0.1:9/v1"),
+                A::Text("mc"),
+                A::Pick(2),
+                A::Text(""),
+                A::Text(""),
+                A::Yes, // save
+                A::No,  // don't switch
+            ],
+        );
+        assert!(out.contains("Added \"c\".\nSaved to"), "{out}");
+        let cfg = fx.config();
+        assert_eq!(cfg.active_model, "a");
+        assert_eq!(cfg.models.len(), 3);
+        assert!(fx.text().contains("// keep me") && fx.text().contains("// first"));
+    }
+
+    #[test]
+    fn edit_active_model_rename_follows() {
+        let fx = Fixture::new(TWO_MODELS);
+        let out = fx.run(
+            "/edit-model a\n",
+            vec![
+                A::Text("a2"),
+                A::Text("http://127.0.0.1:9/v1"),
+                A::Text("ma"),
+                A::Pick(0), // keep key (none)
+                A::Text(""),
+                A::Text(""),
+                A::Yes,
+            ],
+        );
+        assert!(out.contains("Updated \"a2\"."), "{out}");
+        assert!(out.ends_with("[a2] ❯ \n"), "{out}");
+        assert_eq!(fx.config().active().unwrap().name, "a2");
+        assert!(fx.text().contains("// first"));
+    }
+
+    #[test]
+    fn edit_rejects_name_of_another_model() {
+        let fx = Fixture::new(TWO_MODELS);
+        fx.run(
+            "/edit-model\n",
+            vec![
+                A::Pick(0),   // which model: a
+                A::Text("b"), // taken by the other model
+                A::Text("a"), // own name is fine
+                A::Text("http://127.0.0.1:9/v1"),
+                A::Text("ma-new"),
+                A::Pick(0),
+                A::Text(""),
+                A::Text(""),
+                A::Yes,
+            ],
+        );
+        let cfg = fx.config();
+        assert_eq!(cfg.models[0].model, "ma-new");
+        assert_eq!(cfg.models.len(), 2);
+    }
+
+    #[test]
+    fn remove_active_model_picks_another() {
+        let fx = Fixture::new(TWO_MODELS);
+        let out = fx.run("/remove-model a\n", vec![A::Yes, A::Pick(0)]);
+        assert!(out.contains("Removed \"a\". Now using \"b\"."), "{out}");
+        let cfg = fx.config();
+        assert_eq!(cfg.active_model, "b");
+        assert_eq!(cfg.models.len(), 1);
+        assert!(fx.text().contains("// keep me"));
+    }
+
+    #[test]
+    fn remove_last_model_leaves_no_model() {
+        let fx = Fixture::new(TWO_MODELS);
+        let out = fx.run(
+            "/remove-model b\n/remove-model a\nhello\n",
+            vec![A::Yes, A::Yes],
+        );
+        assert!(
+            out.contains("No models left; add one with /add-model."),
+            "{out}"
+        );
+        assert!(out.contains("[no model] ❯ No model selected."), "{out}");
+        assert_eq!(fx.config(), Config::default());
+    }
+
+    #[test]
+    fn cancel_and_decline_change_nothing() {
+        let fx = Fixture::new(TWO_MODELS);
+        let out = fx.run(
+            "/add-model\n/remove-model a\n/remove-model\n/edit-model zzz\n",
+            vec![A::Cancel, A::No, A::Cancel],
+        );
+        assert_eq!(
+            out.matches("Cancelled, nothing changed.").count(),
+            3,
+            "{out}"
+        );
+        assert!(
+            out.contains("No model named \"zzz\". Models: a, b"),
+            "{out}"
+        );
+        assert_eq!(fx.text(), TWO_MODELS);
+    }
+
+    #[test]
+    fn save_error_is_reported_and_state_kept() {
+        let fx = Fixture::new(TWO_MODELS);
+        let (_tx, interrupts) = Interrupts::manual();
+        let mut repl = Repl {
+            rt: &fx.rt,
+            client: &fx.client,
+            config: fx.config(),
+            config_path: fx.path.clone(),
+            interactive: false,
+            interrupts,
+            ui: Some(Box::new(ScriptedUi::new([A::Yes]))),
+        };
+        // The file gets broken by hand while the app runs.
+        std::fs::write(&fx.path, "{ broken").unwrap();
+        let mut out = Vec::new();
+        repl.run(PlainInput("/remove-model b\n".as_bytes()), &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Nothing was changed."), "{out}");
+        assert_eq!(repl.config.models.len(), 2);
+        assert_eq!(fx.text(), "{ broken");
+    }
+
+    #[test]
+    fn wizard_needs_a_terminal() {
+        let rt = Runtime::new().unwrap();
+        let client = Client::new().unwrap();
+        let m = model("http://127.0.0.1:9");
+        let (_tx, interrupts) = Interrupts::manual();
+        let mut out = Vec::new();
+        repl(&rt, &client, &m, interrupts)
+            .run(PlainInput("/add-model\n".as_bytes()), &mut out)
+            .unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("needs an interactive terminal")
+        );
     }
 }

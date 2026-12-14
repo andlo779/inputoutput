@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+console = "0.16"
+dialoguer = "0.12.1"
 dirs = "7.0.0"
 jsonc-parser = { version = "0.34.2", features = ["serde", "cst"] }
 reedline = "0.53.0"
