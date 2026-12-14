@@ -28,7 +28,7 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
         job was cancelled once while waiting for a runner, a re-run fixed it)
         Tested: Linux aarch64 binary here, macOS arm64 binary by the user (M5 Pro).
 
-**Next step:** none planned. Ideas: Homebrew tap (see below), model-picker shortcut. Notes:
+**Next step:** pick from the Todo list below (suggested: model-ID list in `/add-model`, `/copy`). Notes:
 - The repo is SHA-1. The first GitHub repo was created as SHA-256 (GitHub
   preview since 2026-12-01) and `actions/checkout` couldn't fetch it, so the
   history was converted with `git fast-export | git fast-import` and pushed to
@@ -62,15 +62,43 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 
 ---
 
-## Ideas for later
+## Todo (after v0.1.0)
 
-- Homebrew tap: repo `andlo779/homebrew-tap` with a formula using the release
-  binaries (`brew install andlo779/tap/inputoutput`, macOS and Linux). Optional:
-  let the release workflow update the formula (needs a token secret set up by
-  the user). homebrew-core only once the project is better known.
-- Keyboard shortcut for the model picker (e.g. Alt+M, maybe F2 for macOS
-  terminals without "Option as Meta"); should keep the text typed so far.
-  Deferred by the user; `/model` covers it for now.
+Suggested order: model-ID list and `/copy` first, formatted replies after that,
+the Homebrew tap once `--version` exists.
+
+### Small
+- [ ] `--version` and `--help` command-line options (needed for bug reports and
+      the Homebrew formula).
+- [ ] `/copy`: put the last reply on the clipboard via OSC 52, so it works over
+      SSH and in containers too.
+- [ ] `/retry`: send the last message again (after an error or a weak answer).
+
+### Medium
+- [ ] Model ID from a list in `/add-model` / `/edit-model`: ask the server
+      (`GET {base_url}/models`) and offer the IDs; fall back to typing when the
+      server doesn't support it.
+- [ ] One-shot mode: `inputoutput "question"` and
+      `git diff | inputoutput "write a commit message"` print the answer and
+      exit (today piped input sends every line as its own message).
+- [ ] `/file path`: add a file's contents to the next message.
+- [ ] Keyboard shortcut for the model picker (e.g. Alt+M, maybe F2 for macOS
+      terminals without "Option as Meta"); keeps the text typed so far.
+      Deferred by the user once; `/model` covers it for now.
+
+### Larger
+- [ ] Formatted replies: render Markdown while streaming (bold, lists, code
+      blocks with syntax colours). Printed lines can't change, so render line by
+      line.
+- [ ] Show the "thinking" of reasoning models (DeepSeek-R1, Qwen3, ...)
+      separately, e.g. greyed out, or hide it with a setting.
+- [ ] `/save [file]`: write the conversation to a Markdown file (opt-in; history
+      stays session-only otherwise).
+- [ ] Homebrew tap: repo `andlo779/homebrew-tap` with a formula using the
+      release binaries (`brew install andlo779/tap/inputoutput`, macOS and
+      Linux). Optional: let the release workflow update the formula (needs a
+      token secret set up by the user). homebrew-core only once the project is
+      better known.
 
 ---
 
