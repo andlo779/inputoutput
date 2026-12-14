@@ -10,20 +10,19 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 - [x] Milestone 1 — scaffold + config loading/creation with tests (17 tests, clippy/fmt clean)
 - [x] Milestone 2 — non-streaming OpenAI client + basic REPL (32 tests total)
 - [x] Milestone 3 — token-by-token streaming (44 tests total)
-- [ ] Milestone 4 — model picker, setup wizard, slash commands, multi-line input
+- [x] Milestone 4 — model picker, setup wizard, slash commands, multi-line input
   - [x] 4a line editor (reedline): multi-line keys, paste, history, Ctrl+C clears line
   - [x] 4b config saving (keep comments)
-  - [ ] 4c startup model picker, `/model`, `/models`
+  - [x] 4c startup model picker, `/model`, `/models` (91 tests total)
   - [x] 4d wizard: `/add-model`, `/edit-model`, `/remove-model`
   - [x] Tab completion for slash commands and model names (user request)
 - [ ] Milestone 5 — polish, README, CI (Linux + macOS)
 
-**Next step:** Milestone 4c (startup model picker, `/model`, `/models`). Notes:
+**Next step:** Milestone 5 (README, clippy/fmt, CI on Linux + macOS). Notes:
 - Editor is used when stdin is a terminal; piped input uses plain line
   reading (one line per message).
 - Ctrl+C during a reply stops it and keeps the partial reply in the history
   (dropped if nothing arrived). At the editor prompt Ctrl+C clears the line.
-- Without an active model the app exits with a hint; the picker comes in 4c.
 - Saving: `config::save_edits(path, &[Edit::...])` re-reads the file, edits only
   the affected values via jsonc-parser's CST (comments, formatting and unknown
   properties stay), validates, then replaces the file atomically (0600,
@@ -36,13 +35,24 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
   quits on it): console raises SIGINT for Ctrl+C in prompts, and the handler
   could otherwise see it after the wizard already returned and quit.
 - With no models configured the app starts and points to `/add-model`. With
-  models but no active one it still exits with a hint; 4c replaces that with
-  a picker.
-- Tab completion: commands come from `chat::COMMANDS` (add new commands there,
-  with `takes_model: true` for `/model` in 4c); model names are refreshed
+  models but no active one it asks which to use (piped input: a hint to use
+  `/model <name>`). `/model` keeps the conversation; only the model changes.
+- Without a terminal, wizard steps still run but fail with "needs an
+  interactive terminal" at the first question (`NoTerminal` UI), so
+  `/model <name>` works with piped input.
+- Tab completion: commands come from `chat::COMMANDS` (add new commands
+  there; `takes_model: true` completes model names); model names are refreshed
   from the config before every prompt.
 - Testing the editor needs a pseudo-terminal that answers the terminal
   queries reedline sends (`ESC[6n` cursor position, `ESC[c` device attributes).
+
+---
+
+## Ideas for later
+
+- Keyboard shortcut for the model picker (e.g. Alt+M, maybe F2 for macOS
+  terminals without "Option as Meta"); should keep the text typed so far.
+  Deferred by the user; `/model` covers it for now.
 
 ---
 
