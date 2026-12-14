@@ -17,8 +17,16 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
   - [x] 4d wizard: `/add-model`, `/edit-model`, `/remove-model`
   - [x] Tab completion for slash commands and model names (user request)
 - [ ] Milestone 5 — polish, README, CI (Linux + macOS)
+  - [x] README (install, config, usage, keys, troubleshooting)
+  - [x] clippy (`-D warnings`) and fmt clean; `rust-version = "1.95"` (reedline needs it)
+  - [x] GitHub Actions CI: fmt, clippy, tests on ubuntu + macos; `cargo check` on 1.95
+  - [x] Release workflow: tag `vX.Y.Z` → draft release, binaries for Linux
+        x86_64/aarch64 (built on Ubuntu 22.04, glibc 2.35) and macOS
+        arm64/x86_64 (cross-built), `.tar.gz` + `.sha256`, then published
+  - [ ] First CI run green on GitHub (needs a push; macOS not tested locally)
+  - [ ] First release `v0.1.0` (tests the release workflow)
 
-**Next step:** Milestone 5 (README, clippy/fmt, CI on Linux + macOS). Notes:
+**Next step:** push and check the first CI run (macOS has never been built). Notes:
 - Editor is used when stdin is a terminal; piped input uses plain line
   reading (one line per message).
 - Ctrl+C during a reply stops it and keeps the partial reply in the history
