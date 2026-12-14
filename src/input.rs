@@ -8,16 +8,21 @@
 //!
 //! Pasted text (bracketed paste) is inserted as a whole and never submitted
 //! halfway. Up/Down move between lines and, at the first/last line, recall
-//! earlier inputs from this session.
+//! earlier inputs from this session. Tab completes slash commands and model
+//! names.
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
+use std::sync::{Arc, Mutex};
 
 use reedline::{
-    EditCommand, Emacs, FileBackedHistory, KeyCode, KeyModifiers, Keybindings, Prompt,
-    PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent,
-    Signal, ValidationResult, Validator, default_emacs_keybindings,
+    ColumnarMenu, Completer, CompletionResult, EditCommand, Emacs, FileBackedHistory, KeyCode,
+    KeyModifiers, Keybindings, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch,
+    PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, Signal, Span, Suggestion,
+    ValidationResult, Validator, default_emacs_keybindings,
 };
+
+use crate::chat::COMMANDS;
 
 /// Max number of inputs kept for Up/Down recall (in memory only).
 const HISTORY_SIZE: usize = 500;
@@ -36,6 +41,9 @@ pub trait InputSource {
     /// Show `prompt` and read the next input. `out` is used by sources that
     /// print the prompt themselves.
     fn read(&mut self, prompt: &str, out: &mut dyn Write) -> io::Result<Input>;
+
+    /// Model names offered by Tab completion (if the source supports it).
+    fn set_model_names(&mut self, _names: &[String]) {}
 }
 
 /// Plain line reader (one line per input) for non-terminal input.
@@ -57,19 +65,32 @@ impl<R: BufRead> InputSource for PlainInput<R> {
 /// Interactive editor for terminals.
 pub struct EditorInput {
     editor: Reedline,
+    model_names: Arc<Mutex<Vec<String>>>,
 }
 
 impl EditorInput {
     pub fn new() -> io::Result<Self> {
         let history =
             FileBackedHistory::new(HISTORY_SIZE).map_err(|e| io::Error::other(e.to_string()))?;
+        let model_names = Arc::new(Mutex::new(Vec::new()));
+        let completer = CommandCompleter {
+            model_names: Arc::clone(&model_names),
+        };
+        let menu = ColumnarMenu::default().with_name(COMPLETION_MENU);
         let editor = Reedline::create()
             .with_edit_mode(Box::new(Emacs::new(keybindings())))
+            .with_completer(Box::new(completer))
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
+            .with_quick_completions(true)
+            .with_partial_completions(true)
             .with_validator(Box::new(BackslashContinuation))
             .with_history(Box::new(history))
             .use_bracketed_paste(true)
             .use_kitty_keyboard_enhancement(true);
-        Ok(Self { editor })
+        Ok(Self {
+            editor,
+            model_names,
+        })
     }
 }
 
@@ -85,6 +106,73 @@ impl InputSource for EditorInput {
             _ => Ok(Input::Interrupted),
         }
     }
+
+    fn set_model_names(&mut self, names: &[String]) {
+        if let Ok(mut current) = self.model_names.lock() {
+            names.clone_into(&mut current);
+        }
+    }
+}
+
+const COMPLETION_MENU: &str = "completion_menu";
+
+/// Tab completion for slash commands and, after commands that take one,
+/// model names.
+struct CommandCompleter {
+    model_names: Arc<Mutex<Vec<String>>>,
+}
+
+impl Completer for CommandCompleter {
+    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+        let names = self
+            .model_names
+            .lock()
+            .map(|n| n.clone())
+            .unwrap_or_default();
+        CompletionResult::fresh(suggest(line, pos, &names))
+    }
+}
+
+/// Suggestions for the text before the cursor (`line[..pos]`).
+pub fn suggest(line: &str, pos: usize, model_names: &[String]) -> Vec<Suggestion> {
+    let Some(before) = line.get(..pos) else {
+        return Vec::new();
+    };
+    if !before.starts_with('/') || before.contains('\n') {
+        return Vec::new();
+    }
+    let suggestion =
+        |value: &str, description: Option<&str>, start: usize, space: bool| Suggestion {
+            value: value.to_string(),
+            description: description.map(str::to_string),
+            span: Span::new(start, pos),
+            append_whitespace: space,
+            ..Suggestion::default()
+        };
+
+    match before.split_once(' ') {
+        // Still typing the command name.
+        None => COMMANDS
+            .iter()
+            .filter(|c| c.name.starts_with(before))
+            .map(|c| suggestion(c.name, Some(c.description), 0, c.takes_model))
+            .collect(),
+        // Typing the argument: complete model names (which may contain
+        // spaces, so the whole rest of the line is the prefix).
+        Some((command, rest)) => {
+            if !COMMANDS.iter().any(|c| c.name == command && c.takes_model) {
+                return Vec::new();
+            }
+            let typed = rest.trim_start();
+            let start = pos - typed.len();
+            let typed_lower = typed.to_lowercase();
+            model_names
+                .iter()
+                .filter(|n| n.to_lowercase().starts_with(&typed_lower))
+                .map(|n| suggestion(n, None, start, false))
+                .collect()
+        }
+    }
 }
 
 /// Emacs-style bindings plus newline keys. Alt+Enter and Shift+Enter
@@ -92,6 +180,19 @@ impl InputSource for EditorInput {
 /// remapped to insert a newline.
 pub fn keybindings() -> Keybindings {
     let mut kb = default_emacs_keybindings();
+    kb.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Tab,
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::Menu(COMPLETION_MENU.to_string()),
+            ReedlineEvent::MenuNext,
+        ]),
+    );
+    kb.add_binding(
+        KeyModifiers::SHIFT,
+        KeyCode::BackTab,
+        ReedlineEvent::MenuPrevious,
+    );
     let newline = || ReedlineEvent::Edit(vec![EditCommand::InsertNewline]);
     kb.add_binding(KeyModifiers::SHIFT, KeyCode::Enter, newline());
     kb.add_binding(KeyModifiers::ALT, KeyCode::Enter, newline());
@@ -202,5 +303,82 @@ mod tests {
         let p = ChatPrompt("[gpt-4o-mini] ❯ ");
         assert_eq!(p.render_prompt_left(), "[gpt-4o-mini]");
         assert_eq!(p.render_prompt_indicator(PromptEditMode::Default), " ❯ ");
+    }
+
+    fn values(s: Vec<Suggestion>) -> Vec<(String, usize, usize, bool)> {
+        s.into_iter()
+            .map(|s| (s.value, s.span.start, s.span.end, s.append_whitespace))
+            .collect()
+    }
+
+    fn names() -> Vec<String> {
+        ["llama3.1", "Local Qwen", "local-big", "gpt-4o-mini"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    #[test]
+    fn completes_command_names() {
+        let s = |line: &str| values(suggest(line, line.len(), &names()));
+        assert_eq!(s("/ed"), [("/edit-model".into(), 0, 3, true)]);
+        assert_eq!(s("/cl"), [("/clear".into(), 0, 3, false)]);
+        let all = s("/");
+        assert_eq!(all.len(), COMMANDS.len());
+        assert!(s("/zz").is_empty());
+        assert!(s("hello").is_empty());
+        assert!(s("").is_empty());
+    }
+
+    #[test]
+    fn completes_model_names_after_model_commands() {
+        let n = names();
+        let s = |line: &str| values(suggest(line, line.len(), &n));
+        assert_eq!(s("/edit-model ll"), [("llama3.1".into(), 12, 14, false)]);
+        // Case-insensitive, and names with spaces.
+        assert_eq!(
+            s("/remove-model loc"),
+            [
+                ("Local Qwen".into(), 14, 17, false),
+                ("local-big".into(), 14, 17, false)
+            ]
+        );
+        assert_eq!(
+            s("/edit-model Local Q"),
+            [("Local Qwen".into(), 12, 19, false)]
+        );
+        // Extra spaces before the name are kept, only the name is replaced.
+        assert_eq!(
+            s("/edit-model   gp"),
+            [("gpt-4o-mini".into(), 14, 16, false)]
+        );
+        assert_eq!(s("/edit-model ").len(), 4);
+        // Commands without a model argument get nothing.
+        assert!(s("/clear ll").is_empty());
+        assert!(s("/add-model ll").is_empty());
+    }
+
+    #[test]
+    fn completion_uses_text_before_cursor_only() {
+        let line = "/edit-model llama3.1";
+        // Cursor after "/ed".
+        assert_eq!(
+            values(suggest(line, 3, &names())),
+            [("/edit-model".into(), 0, 3, true)]
+        );
+        // Position inside a multi-byte character is ignored safely.
+        assert!(suggest("/é", 2, &names()).is_empty());
+        assert!(suggest("/edit-model x\nmore", 19, &names()).is_empty());
+    }
+
+    #[test]
+    fn tab_opens_completion_menu() {
+        let kb = keybindings();
+        assert_eq!(
+            kb.find_binding(KeyModifiers::NONE, KeyCode::Tab),
+            Some(ReedlineEvent::UntilFound(vec![
+                ReedlineEvent::Menu(COMPLETION_MENU.to_string()),
+                ReedlineEvent::MenuNext,
+            ]))
+        );
     }
 }

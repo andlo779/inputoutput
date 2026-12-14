@@ -199,6 +199,47 @@ pub fn parse_command(line: &str) -> Option<Command> {
     })
 }
 
+/// A slash command for Tab completion.
+pub struct CommandInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// The command takes a model name as argument.
+    pub takes_model: bool,
+}
+
+pub const COMMANDS: &[CommandInfo] = &[
+    CommandInfo {
+        name: "/add-model",
+        description: "add a model connection",
+        takes_model: false,
+    },
+    CommandInfo {
+        name: "/edit-model",
+        description: "change a model connection",
+        takes_model: true,
+    },
+    CommandInfo {
+        name: "/remove-model",
+        description: "remove a model connection",
+        takes_model: true,
+    },
+    CommandInfo {
+        name: "/clear",
+        description: "start a new conversation",
+        takes_model: false,
+    },
+    CommandInfo {
+        name: "/help",
+        description: "show commands and keys",
+        takes_model: false,
+    },
+    CommandInfo {
+        name: "/exit",
+        description: "quit",
+        takes_model: false,
+    },
+];
+
 pub const HELP: &str = "\
 Commands:
   /add-model            add a model connection (wizard)
@@ -213,6 +254,7 @@ Keys:
   Shift+Enter           new line (terminals with the kitty keyboard protocol)
   Alt+Enter, Ctrl+J     new line (every terminal)
   \\ then Enter          continue on the next line
+  Tab                   complete commands and model names
   Up / Down             move between lines, recall earlier inputs
   Ctrl+C                stop the current reply / clear the input / cancel a wizard";
 
@@ -240,6 +282,7 @@ impl Repl<'_> {
     pub fn run(&mut self, mut input: impl InputSource, mut out: impl Write) -> io::Result<()> {
         let mut session = Session::new();
         loop {
+            input.set_model_names(&names(&self.config));
             let text = match input.read(&prompt(self.config.active()), &mut out)? {
                 Input::Text(text) => text,
                 Input::Interrupted => continue,
