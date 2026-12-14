@@ -14,10 +14,10 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
   - [x] 4a line editor (reedline): multi-line keys, paste, history, Ctrl+C clears line
   - [x] 4b config saving (keep comments)
   - [ ] 4c startup model picker, `/model`, `/models`
-  - [ ] 4d wizard: `/add-model`, `/edit-model`, `/remove-model`
+  - [x] 4d wizard: `/add-model`, `/edit-model`, `/remove-model`
 - [ ] Milestone 5 — polish, README, CI (Linux + macOS)
 
-**Next step:** Milestone 4d (wizard), then 4c (model picker); the user asked about the wizard, so it goes first unless they say otherwise. Notes:
+**Next step:** Milestone 4c (startup model picker, `/model`, `/models`). Notes:
 - Editor is used when stdin is a terminal; piped input uses plain line
   reading (one line per message).
 - Ctrl+C during a reply stops it and keeps the partial reply in the history
@@ -26,8 +26,17 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 - Saving: `config::save_edits(path, &[Edit::...])` re-reads the file, edits only
   the affected values via jsonc-parser's CST (comments, formatting and unknown
   properties stay), validates, then replaces the file atomically (0600,
-  follows symlinks). Its functions carry `#[cfg_attr(not(test), expect(dead_code))]`
-  until 4c/4d use them; remove those attributes then.
+  follows symlinks).
+- Wizard (`src/wizard.rs`): questions go through the `Ui` trait; `TerminalUi`
+  uses dialoguer, tests use `ScriptedUi`. The hidden key prompt is our own
+  (dialoguer's Password reads a cooked line, where Ctrl+C neither cancels nor
+  returns). While a wizard runs, Ctrl+C is captured like during a reply.
+- In a terminal, a Ctrl+C *signal* while idle is ignored (only piped input
+  quits on it): console raises SIGINT for Ctrl+C in prompts, and the handler
+  could otherwise see it after the wizard already returned and quit.
+- With no models configured the app starts and points to `/add-model`. With
+  models but no active one it still exits with a hint; 4c replaces that with
+  a picker.
 - Testing the editor needs a pseudo-terminal that answers the terminal
   queries reedline sends (`ESC[6n` cursor position, `ESC[c` device attributes).
 
