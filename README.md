@@ -1,2 +1,241 @@
 # inputoutput
-Lets see where this go
+
+A small terminal chat client for AI models. You type, the reply streams back
+token by token. It talks to any server that speaks the OpenAI chat API
+(`POST {base_url}/chat/completions`): OpenAI itself, Ollama, LM Studio,
+llama.cpp, vLLM, OpenRouter and many more.
+
+```
+inputoutput · model: local (llama3.1 @ http://localhost:11434/v1)
+Type /help for commands and keys. /exit or Ctrl+D quits.
+
+[local] ❯ Write a haiku about terminals
+Blinking cursor waits,
+...
+```
+
+- Several models in one config file; one is active and always shown in the
+  prompt. Switch with `/model` without losing the conversation.
+- Add, change and remove models from inside the app, or edit the config file
+  by hand. Comments in the file are kept when the app saves it.
+- Multi-line input, Tab completion for commands and model names.
+- Runs on Linux and macOS. The conversation lives in memory only and is gone
+  when you quit.
+
+## Install
+
+### Download a binary
+
+Each [release](https://github.com/andlo779/inputoutput/releases) has
+ready-made binaries:
+
+| System | File |
+|---|---|
+| Linux, x86_64 | `inputoutput-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, ARM (aarch64) | `inputoutput-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple Silicon | `inputoutput-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `inputoutput-<version>-x86_64-apple-darwin.tar.gz` |
+
+Unpack it and put `inputoutput` somewhere on your `PATH`, for example:
+
+```sh
+tar -xzf inputoutput-*.tar.gz
+mkdir -p ~/.local/bin && mv inputoutput-*/inputoutput ~/.local/bin/
+```
+
+Each file has a `.sha256` next to it; `shasum -a 256 -c <file>.sha256`
+checks the download.
+
+**macOS:** the binaries are not signed by Apple. If you downloaded with a
+browser, macOS blocks the first start; allow it under System Settings →
+Privacy & Security, or remove the download mark with
+`xattr -d com.apple.quarantine ~/.local/bin/inputoutput`. Downloads with
+`curl` are not affected.
+
+The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+Fedora 36 and later).
+
+### Build from source
+
+You need Rust 1.95 or newer. If you don't have it, install it with
+[rustup](https://rustup.rs) (on macOS run `xcode-select --install` first):
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Then install inputoutput:
+
+```sh
+cargo install --git https://github.com/andlo779/inputoutput
+```
+
+or, from a clone of this repository:
+
+```sh
+cargo install --path .
+```
+
+This puts the `inputoutput` binary in `~/.cargo/bin`. No OpenSSL is needed.
+
+## First start
+
+```sh
+inputoutput
+```
+
+On the first start the app creates a config file with one example model
+(`gpt-4o-mini` on OpenAI) and tells you where it is.
+
+- **Using OpenAI:** set your key in the environment, `export OPENAI_API_KEY=sk-...`,
+  and start chatting.
+- **Using something else** (for example a local Ollama): type `/add-model`
+  and answer the questions. Then remove the example with `/remove-model`.
+
+## Config file
+
+The file is `~/.config/inputoutput/config.jsonc`. If `~/.config` doesn't exist,
+it is `~/.inputoutput/config.jsonc`. A `config.json` in the same folder is
+read when there is no `config.jsonc`.
+
+The file is JSON with comments (`//`, `/* */`) and trailing commas allowed. It
+is created with permissions `0600`, because it can contain API keys.
+
+```jsonc
+{
+  // The model in use; must match a "name" below
+  "active_model": "local",
+  "models": [
+    {
+      "name": "local",                          // your label, shown in the prompt
+      "base_url": "http://localhost:11434/v1",  // Ollama
+      "model": "llama3.1"                       // model ID sent to the server
+    },
+    {
+      "name": "gpt-4o-mini",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini",
+      "api_key_env": "OPENAI_API_KEY",
+      "temperature": 0.7,
+      "system_prompt": "You are a helpful assistant."
+    }
+  ]
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | Your label for the entry. Must be unique. |
+| `base_url` | yes | Server address up to the API version, e.g. `https://api.openai.com/v1`. `/chat/completions` is added by the app. |
+| `model` | yes | The model ID the server expects. |
+| `api_key` | no | The key itself, stored in the file. |
+| `api_key_env` | no | Name of an environment variable that holds the key. Used when `api_key` is not set. |
+| `temperature` | no | 0 to 2. Lower is more focused, higher more varied. Left out = server default. |
+| `system_prompt` | no | Instructions sent before the conversation, e.g. the tone or language of the answers. |
+
+Without any key, requests are sent without authentication, which is what
+local servers like Ollama expect.
+
+If `active_model` is empty or names a model that isn't in the list, the app
+asks which model to use when it starts.
+
+Changes made by hand are read on the next start. Changes made in the app
+(`/model`, `/add-model`, ...) are saved right away.
+
+## Usage
+
+Type a message and press Enter. While a reply streams in, Ctrl+C stops it;
+the part that arrived stays in the conversation.
+
+### Commands
+
+| Command | |
+|---|---|
+| `/model [name]` | Switch the model. Without a name you get a list. The conversation continues. |
+| `/models` | List the models; `*` marks the active one. |
+| `/add-model` | Add a model (asks for name, URL, model ID, key, ...). |
+| `/edit-model [name]` | Change a model. |
+| `/remove-model [name]` | Remove a model. |
+| `/clear` | Start a new conversation. |
+| `/help` | Show commands and keys. |
+| `/exit` | Quit (Ctrl+D also works). |
+
+### Keys
+
+| Key | |
+|---|---|
+| Enter | Send |
+| Shift+Enter | New line (terminals with the kitty keyboard protocol, see below) |
+| Alt+Enter, Ctrl+J | New line (every terminal) |
+| `\` at the end of a line, then Enter | Continue on the next line |
+| Tab, Shift+Tab | Complete commands and model names, move through the choices |
+| Up / Down | Move between lines; at the first/last line, recall earlier inputs |
+| Ctrl+C | Stop the reply / clear the input / cancel a wizard |
+| Ctrl+D | Quit (on an empty line) |
+
+Pasted text arrives as one block, so a pasted multi-line text is never sent
+halfway.
+
+**Shift+Enter** only works in terminals that report it separately from Enter
+(kitty keyboard protocol): for example kitty, WezTerm, Ghostty, foot and
+Alacritty, or iTerm2 with "Report keys using CSI u" turned on. In other
+terminals use Alt+Enter or Ctrl+J.
+
+**Alt on macOS:** in Terminal.app and iTerm2, Alt+Enter needs "Use Option as
+Meta key" (Terminal.app: Settings → Profiles → Keyboard; iTerm2: Profiles →
+Keys → Left Option key: Esc+). Ctrl+J always works.
+
+## Piped input
+
+When input doesn't come from a terminal, every line is one message and the
+replies go to stdout:
+
+```sh
+printf 'Name three prime numbers\n' | inputoutput
+```
+
+`/model <name>` works in this mode. Commands that ask questions
+(`/add-model`, ...) need a terminal.
+
+## Troubleshooting
+
+The app explains failed requests in plain words, for example:
+
+- **could not connect**: the server isn't running or `base_url` is wrong.
+- **authentication failed (401)**: the key is missing or wrong. If you use
+  `api_key_env`, check that the variable is set in the shell that runs the app.
+- **not found (404)**: usually the model ID, or `base_url` is missing its
+  `/v1`.
+- **the server did not respond within 120 seconds**: the server accepted
+  the request but sent nothing for two minutes. Large local models can be
+  slow to load the first time; try again.
+
+## Development
+
+```sh
+cargo test                                  # unit and mock-server tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+Tests never contact a real AI service; they use local mock servers.
+
+GitHub Actions runs these checks on Linux and macOS for every push to `main`
+and every pull request.
+
+### Releasing
+
+1. Set the new version in `Cargo.toml` (e.g. `0.2.0`), run `cargo build` so
+   `Cargo.lock` follows, and commit.
+2. Tag and push:
+   ```sh
+   git tag v0.2.0
+   git push origin main v0.2.0
+   ```
+3. The release workflow builds the four binaries and publishes them as a
+   GitHub release. The tag must match the version in `Cargo.toml`, or the
+   workflow stops before building anything.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
