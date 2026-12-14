@@ -1,6 +1,9 @@
 mod chat;
 mod client;
 mod config;
+mod sse;
+#[cfg(test)]
+mod test_support;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
@@ -50,16 +53,18 @@ fn run() -> anyhow::Result<()> {
     if api_key.is_none() {
         println!("Note: no API key found for this model (api_key / api_key_env).");
     }
-    println!("Type /help for commands, /exit or Ctrl+D to quit.\n");
+    println!("Type /help for commands. Ctrl+C stops a reply; /exit or Ctrl+D quits.\n");
 
     let rt = tokio::runtime::Runtime::new().context("could not start async runtime")?;
     let client = client::Client::new()?;
-    let repl = chat::Repl {
+    let interrupts = chat::Interrupts::install(&rt);
+    let mut repl = chat::Repl {
         rt: &rt,
         client: &client,
         model,
         api_key,
         interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
+        interrupts,
     };
     repl.run(io::stdin().lock(), io::stdout().lock())?;
     Ok(())

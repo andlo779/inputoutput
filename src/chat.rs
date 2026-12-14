@@ -1,8 +1,11 @@
-//! Chat session (in-memory history) and the basic line-based REPL.
+//! Chat session (in-memory history), Ctrl+C handling and the line-based REPL.
 
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::runtime::Runtime;
+use tokio::sync::watch;
 
 use crate::client::{Client, ClientError, Message, Role};
 use crate::config::ModelConfig;
@@ -27,26 +30,127 @@ impl Session {
         self.history.clear();
     }
 
-    /// Send `text` with the whole history. On success both the user message
-    /// and the reply are kept; on failure the history is left unchanged.
+    /// Send `text` with the whole history, calling `on_delta` for each
+    /// piece of the reply as it arrives. If `cancel` completes first, the
+    /// reply is stopped.
+    ///
+    /// History afterwards:
+    /// - complete reply: user message + reply are kept
+    /// - cancelled: user message + the partial reply (what was shown) are
+    ///   kept; if nothing arrived yet, the turn is dropped
+    /// - error: the turn is dropped
     pub async fn send(
         &mut self,
         client: &Client,
         model: &ModelConfig,
         api_key: Option<&str>,
         text: &str,
-    ) -> Result<String, ClientError> {
+        mut on_delta: impl FnMut(&str),
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Reply, ClientError> {
         self.history.push(Message::new(Role::User, text));
-        match client.complete(model, api_key, &self.history).await {
-            Ok(reply) => {
+        let mut partial = String::new();
+        let result = {
+            let stream = client.stream(model, api_key, &self.history, |d| {
+                partial.push_str(d);
+                on_delta(d);
+            });
+            tokio::select! {
+                r = stream => Some(r),
+                () = cancel => None,
+            }
+        };
+        match result {
+            Some(Ok(reply)) => {
                 self.history
                     .push(Message::new(Role::Assistant, reply.clone()));
-                Ok(reply)
+                Ok(Reply::Complete(reply))
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 self.history.pop();
                 Err(e)
             }
+            None => {
+                if partial.is_empty() {
+                    self.history.pop();
+                } else {
+                    self.history
+                        .push(Message::new(Role::Assistant, partial.clone()));
+                }
+                Ok(Reply::Cancelled(partial))
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    Complete(String),
+    /// Stopped by the user; holds the text received so far.
+    Cancelled(String),
+}
+
+/// Ctrl+C handling: while a reply is streaming, Ctrl+C cancels it;
+/// otherwise it quits the app.
+pub struct Interrupts {
+    rx: watch::Receiver<u64>,
+    replying: Arc<AtomicBool>,
+    /// Keeps the channel open when there is no signal task (tests).
+    _tx: Option<watch::Sender<u64>>,
+}
+
+impl Interrupts {
+    /// Install the Ctrl+C handler on `rt`.
+    pub fn install(rt: &Runtime) -> Self {
+        let (tx, rx) = watch::channel(0u64);
+        let replying = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&replying);
+        rt.spawn(async move {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if flag.load(Ordering::SeqCst) {
+                    tx.send_modify(|n| *n += 1);
+                } else {
+                    // At the prompt: behave like a normal Ctrl+C and quit.
+                    // Use stderr: the REPL holds the stdout lock while it
+                    // waits for input, so println! would block forever.
+                    eprintln!();
+                    std::process::exit(130);
+                }
+            }
+        });
+        Self {
+            rx,
+            replying,
+            _tx: None,
+        }
+    }
+
+    /// Interrupts triggered by hand through the returned sender.
+    #[cfg(test)]
+    pub fn manual() -> (watch::Sender<u64>, Self) {
+        let (tx, rx) = watch::channel(0u64);
+        let me = Self {
+            rx,
+            replying: Arc::new(AtomicBool::new(true)),
+            _tx: Some(tx.clone()),
+        };
+        (tx, me)
+    }
+
+    /// Start of a reply: forget earlier interrupts and route Ctrl+C here.
+    fn begin(&mut self) {
+        self.rx.borrow_and_update();
+        self.replying.store(true, Ordering::SeqCst);
+    }
+
+    fn end(&self) {
+        self.replying.store(false, Ordering::SeqCst);
+    }
+
+    /// Completes on the next interrupt.
+    async fn next(&mut self) {
+        if self.rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -92,11 +196,12 @@ pub struct Repl<'a> {
     pub api_key: Option<String>,
     /// Show the "thinking…" indicator (only on a real terminal).
     pub interactive: bool,
+    pub interrupts: Interrupts,
 }
 
 impl Repl<'_> {
     /// Read lines from `input` until EOF or `/exit`.
-    pub fn run(&self, mut input: impl BufRead, mut out: impl Write) -> io::Result<()> {
+    pub fn run(&mut self, mut input: impl BufRead, mut out: impl Write) -> io::Result<()> {
         let mut session = Session::new();
         let mut line = String::new();
         loop {
@@ -123,27 +228,59 @@ impl Repl<'_> {
                 Some(Command::Unknown(cmd)) => {
                     writeln!(out, "Unknown command: {cmd} (type /help)")?;
                 }
-                None => {
-                    if self.interactive {
-                        write!(out, "thinking…")?;
-                        out.flush()?;
-                    }
-                    let result = self.rt.block_on(session.send(
-                        self.client,
-                        self.model,
-                        self.api_key.as_deref(),
-                        text,
-                    ));
-                    if self.interactive {
-                        // Erase the indicator line.
-                        write!(out, "\r\x1b[2K")?;
-                    }
-                    match result {
-                        Ok(reply) => writeln!(out, "{reply}\n")?,
-                        Err(e) => writeln!(out, "error: {e}\n")?,
-                    }
-                }
+                None => self.reply(&mut session, text, &mut out)?,
             }
+        }
+    }
+
+    /// Stream one reply to `out`; Ctrl+C stops it.
+    fn reply(&mut self, session: &mut Session, text: &str, out: &mut impl Write) -> io::Result<()> {
+        let mut indicator = self.interactive;
+        if indicator {
+            write!(out, "thinking…")?;
+            out.flush()?;
+        }
+
+        let mut write_err = None;
+        let mut ends_with_newline = true;
+        self.interrupts.begin();
+        let result = self.rt.block_on(session.send(
+            self.client,
+            self.model,
+            self.api_key.as_deref(),
+            text,
+            |delta| {
+                if write_err.is_some() {
+                    return;
+                }
+                let r = (|| {
+                    if indicator {
+                        write!(out, "\r\x1b[2K")?;
+                        indicator = false;
+                    }
+                    write!(out, "{delta}")?;
+                    out.flush()
+                })();
+                ends_with_newline = delta.ends_with('\n');
+                write_err = r.err();
+            },
+            self.interrupts.next(),
+        ));
+        self.interrupts.end();
+        if let Some(e) = write_err {
+            return Err(e);
+        }
+
+        if indicator {
+            write!(out, "\r\x1b[2K")?;
+        }
+        if !ends_with_newline {
+            writeln!(out)?;
+        }
+        match result {
+            Ok(Reply::Complete(_)) => writeln!(out),
+            Ok(Reply::Cancelled(_)) => writeln!(out, "[reply stopped]\n"),
+            Err(e) => writeln!(out, "error: {e}\n"),
         }
     }
 }
@@ -151,7 +288,10 @@ impl Repl<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use crate::test_support::{DONE_EVENT, delta_event, streaming_server};
+    use serde_json::Value;
+    use std::time::Duration;
+    use tokio::sync::Notify;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -167,8 +307,8 @@ mod tests {
         }
     }
 
-    /// Replies with "reply N" where N is the number of messages received;
-    /// a user message "fail" yields a 500.
+    /// Streams "reply N" (in two pieces) where N is the number of messages
+    /// received; a user message "fail" yields a 500.
     struct Echo;
     impl Respond for Echo {
         fn respond(&self, req: &Request) -> ResponseTemplate {
@@ -177,10 +317,12 @@ mod tests {
             if messages.last().unwrap()["content"] == "fail" {
                 return ResponseTemplate::new(500).set_body_string("boom");
             }
-            ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{"message": {"role": "assistant",
-                    "content": format!("reply {}", messages.len())}}]
-            }))
+            let sse = format!(
+                "{}{}{DONE_EVENT}",
+                delta_event("reply "),
+                delta_event(&messages.len().to_string())
+            );
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
         }
     }
 
@@ -191,6 +333,21 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// Sends a message that is never cancelled and collects the deltas.
+    async fn send(
+        s: &mut Session,
+        client: &Client,
+        m: &ModelConfig,
+        text: &str,
+    ) -> Result<Reply, ClientError> {
+        s.send(client, m, None, text, |_| {}, std::future::pending())
+            .await
+    }
+
+    fn complete(text: &str) -> Reply {
+        Reply::Complete(text.into())
     }
 
     #[test]
@@ -213,16 +370,97 @@ mod tests {
         let m = model(&server.uri());
         let mut s = Session::new();
 
-        assert_eq!(s.send(&client, &m, None, "one").await.unwrap(), "reply 1");
-        assert_eq!(s.send(&client, &m, None, "two").await.unwrap(), "reply 3");
+        assert_eq!(
+            send(&mut s, &client, &m, "one").await.unwrap(),
+            complete("reply 1")
+        );
+        assert_eq!(
+            send(&mut s, &client, &m, "two").await.unwrap(),
+            complete("reply 3")
+        );
         assert_eq!(s.history().len(), 4);
 
-        assert!(s.send(&client, &m, None, "fail").await.is_err());
+        assert!(send(&mut s, &client, &m, "fail").await.is_err());
         assert_eq!(s.history().len(), 4);
         assert_eq!(s.history()[3], Message::new(Role::Assistant, "reply 3"));
 
         s.clear();
-        assert_eq!(s.send(&client, &m, None, "again").await.unwrap(), "reply 1");
+        assert_eq!(
+            send(&mut s, &client, &m, "again").await.unwrap(),
+            complete("reply 1")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_partial_reply_in_history() {
+        let url = streaming_server(vec![
+            (Duration::ZERO, delta_event("Hel")),
+            (Duration::from_secs(10), DONE_EVENT.into()),
+        ])
+        .await;
+        let client = Client::new().unwrap();
+        let m = model(&url);
+        let mut s = Session::new();
+        let got_data = Notify::new();
+
+        let reply = s
+            .send(
+                &client,
+                &m,
+                None,
+                "hi",
+                |_| got_data.notify_one(),
+                got_data.notified(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, Reply::Cancelled("Hel".into()));
+        assert_eq!(
+            s.history(),
+            [
+                Message::new(Role::User, "hi"),
+                Message::new(Role::Assistant, "Hel")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_before_any_data_drops_the_turn() {
+        let url = streaming_server(vec![(Duration::from_secs(10), DONE_EVENT.into())]).await;
+        let client = Client::new().unwrap();
+        let mut s = Session::new();
+
+        let started = std::time::Instant::now();
+        let reply = s
+            .send(
+                &client,
+                &model(&url),
+                None,
+                "hi",
+                |_| {},
+                tokio::time::sleep(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, Reply::Cancelled(String::new()));
+        assert!(s.history().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    fn repl<'a>(
+        rt: &'a Runtime,
+        client: &'a Client,
+        m: &'a ModelConfig,
+        interrupts: Interrupts,
+    ) -> Repl<'a> {
+        Repl {
+            rt,
+            client,
+            model: m,
+            api_key: None,
+            interactive: false,
+            interrupts,
+        }
     }
 
     #[test]
@@ -231,17 +469,15 @@ mod tests {
         let server = rt.block_on(echo_server());
         let client = Client::new().unwrap();
         let m = model(&server.uri());
-        let repl = Repl {
-            rt: &rt,
-            client: &client,
-            model: &m,
-            api_key: None,
-            interactive: false,
-        };
+        let (tx, interrupts) = Interrupts::manual();
+        // An interrupt from before the reply started must not cancel it.
+        tx.send_modify(|n| *n += 1);
 
         let input = "hi\n\nthere\nfail\n/clear\nfresh\n/bogus\n/exit\nnever sent\n";
         let mut out = Vec::new();
-        repl.run(input.as_bytes(), &mut out).unwrap();
+        repl(&rt, &client, &m, interrupts)
+            .run(input.as_bytes(), &mut out)
+            .unwrap();
         let out = String::from_utf8(out).unwrap();
 
         let p = "[mock] ❯ ";
@@ -260,19 +496,40 @@ mod tests {
     }
 
     #[test]
+    fn repl_ctrl_c_stops_the_reply_and_continues() {
+        let rt = Runtime::new().unwrap();
+        let url = rt.block_on(streaming_server(vec![
+            (Duration::ZERO, delta_event("Hel")),
+            (Duration::from_secs(10), DONE_EVENT.into()),
+        ]));
+        let client = Client::new().unwrap();
+        let m = model(&url);
+        let (tx, interrupts) = Interrupts::manual();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.send_modify(|n| *n += 1);
+            tokio::time::sleep(Duration::from_secs(30)).await; // keep tx alive
+        });
+
+        let mut out = Vec::new();
+        repl(&rt, &client, &m, interrupts)
+            .run("hi\n/help\n".as_bytes(), &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let p = "[mock] ❯ ";
+        assert_eq!(out, format!("{p}Hel\n[reply stopped]\n\n{p}{HELP}\n{p}\n"));
+    }
+
+    #[test]
     fn repl_exits_on_eof() {
         let rt = Runtime::new().unwrap();
         let client = Client::new().unwrap();
         let m = model("http://127.0.0.1:9");
-        let repl = Repl {
-            rt: &rt,
-            client: &client,
-            model: &m,
-            api_key: None,
-            interactive: false,
-        };
+        let (_tx, interrupts) = Interrupts::manual();
         let mut out = Vec::new();
-        repl.run(&b""[..], &mut out).unwrap();
+        repl(&rt, &client, &m, interrupts)
+            .run(&b""[..], &mut out)
+            .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "[mock] ❯ \n");
     }
 }

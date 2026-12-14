@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::ModelConfig;
+use crate::sse::SseParser;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Max time without receiving data from the server.
@@ -58,6 +59,8 @@ pub enum ClientError {
     RateLimited(String),
     #[error("API error ({status}): {message}")]
     Api { status: u16, message: String },
+    #[error("the server reported an error during the reply: {0}")]
+    StreamError(String),
     #[error("unexpected response from the server: {0}")]
     InvalidResponse(String),
     #[error("network error: {0}")]
@@ -90,6 +93,59 @@ struct ResponseMessage {
     content: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: Option<ResponseMessage>,
+}
+
+fn is_json(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"))
+}
+
+/// Parse a non-streaming `chat.completion` body.
+fn parse_full_response(text: &str) -> Result<String, ClientError> {
+    let parsed: ChatResponse = serde_json::from_str(text)
+        .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(text))))?;
+    parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message.content)
+        .ok_or_else(|| ClientError::InvalidResponse("the reply contained no message".into()))
+}
+
+/// Parse one `chat.completion.chunk` event; returns its text, if any.
+/// An `{"error": ..}` event is turned into an error.
+fn parse_stream_event(data: &str) -> Result<Option<String>, ClientError> {
+    let value: serde_json::Value = serde_json::from_str(data)
+        .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(data))))?;
+    if value.get("error").is_some() {
+        return Err(ClientError::StreamError(
+            api_message(data).unwrap_or_default(),
+        ));
+    }
+    let chunk: StreamChunk = serde_json::from_value(value)
+        .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(data))))?;
+    Ok(chunk
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.delta)
+        .and_then(|d| d.content)
+        .filter(|s| !s.is_empty()))
+}
+
 pub struct Client {
     http: reqwest::Client,
     read_timeout: Duration,
@@ -113,14 +169,18 @@ impl Client {
         })
     }
 
-    /// Send the conversation and return the assistant's full reply.
+    /// Send the conversation with `"stream": true` and call `on_delta` for
+    /// each piece of text as it arrives. Returns the full reply.
     ///
-    /// The model's `system_prompt` (if any) is prepended to `history`.
-    pub async fn complete(
+    /// The model's `system_prompt` (if any) is prepended to `history`. A
+    /// server that ignores `stream` and answers with plain JSON is handled
+    /// too (`on_delta` is then called once with the whole reply).
+    pub async fn stream(
         &self,
         model: &ModelConfig,
         api_key: Option<&str>,
         history: &[Message],
+        mut on_delta: impl FnMut(&str),
     ) -> Result<String, ClientError> {
         let url = endpoint(&model.base_url)?;
         let system = model
@@ -132,7 +192,7 @@ impl Client {
             model: &model.model,
             messages: system.iter().chain(history).collect(),
             temperature: model.temperature,
-            stream: false,
+            stream: true,
         };
 
         let mut request = self.http.post(url.clone()).json(&body);
@@ -140,28 +200,63 @@ impl Client {
             request = request.bearer_auth(key);
         }
 
-        let response = request
+        let mut response = request
             .send()
             .await
             .map_err(|e| self.map_send_error(e, &url))?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| self.map_send_error(e, &url))?;
 
-        if !status.is_success() {
-            return Err(status_error(status, &text, &url, &model.model));
+        if !status.is_success() || is_json(&response) {
+            let text = response
+                .text()
+                .await
+                .map_err(|e| self.map_send_error(e, &url))?;
+            if !status.is_success() {
+                return Err(status_error(status, &text, &url, &model.model));
+            }
+            let reply = parse_full_response(&text)?;
+            on_delta(&reply);
+            return Ok(reply);
         }
 
-        let parsed: ChatResponse = serde_json::from_str(&text)
-            .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(&text))))?;
-        parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .ok_or_else(|| ClientError::InvalidResponse("the reply contained no message".into()))
+        let mut parser = SseParser::new();
+        let mut reply = String::new();
+        let mut saw_event = false;
+        let mut handle = |data: String, reply: &mut String| -> Result<bool, ClientError> {
+            saw_event = true;
+            if data.trim() == "[DONE]" {
+                return Ok(true);
+            }
+            if let Some(delta) = parse_stream_event(&data)? {
+                on_delta(&delta);
+                reply.push_str(&delta);
+            }
+            Ok(false)
+        };
+
+        loop {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|e| self.map_send_error(e, &url))?;
+            let Some(chunk) = chunk else {
+                // Server closed the stream without [DONE]; accept what we have.
+                if let Some(data) = parser.finish() {
+                    handle(data, &mut reply)?;
+                }
+                if !saw_event {
+                    return Err(ClientError::InvalidResponse(
+                        "the server sent no reply data".into(),
+                    ));
+                }
+                return Ok(reply);
+            };
+            for data in parser.push(&chunk) {
+                if handle(data, &mut reply)? {
+                    return Ok(reply);
+                }
+            }
+        }
     }
 
     fn map_send_error(&self, e: reqwest::Error, url: &Url) -> ClientError {
@@ -276,6 +371,7 @@ fn root_cause(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{DONE_EVENT, delta_event, streaming_server};
     use serde_json::json;
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -292,15 +388,24 @@ mod tests {
         }
     }
 
-    fn reply(content: &str) -> ResponseTemplate {
+    /// A complete event-stream body, as returned all at once by wiremock.
+    fn sse_reply(parts: &[&str]) -> ResponseTemplate {
+        let mut body = String::from(": comment\n\n");
+        body.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n");
+        for p in parts {
+            body.push_str(&delta_event(p));
+        }
+        body.push_str("data: {\"choices\":[]}\n\n"); // e.g. a usage-only chunk
+        body.push_str(DONE_EVENT);
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+
+    fn json_reply(content: &str) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_json(json!({
-            "id": "x",
             "object": "chat.completion",
-            "choices": [{
-                "index": 0,
+            "choices": [{"index": 0,
                 "message": {"role": "assistant", "content": content},
-                "finish_reason": "stop"
-            }]
+                "finish_reason": "stop"}]
         }))
     }
 
@@ -308,8 +413,34 @@ mod tests {
         vec![Message::new(Role::User, text)]
     }
 
+    /// Stream and collect (deltas, full reply).
+    async fn run(
+        client: &Client,
+        m: &ModelConfig,
+        key: Option<&str>,
+    ) -> Result<(Vec<String>, String), ClientError> {
+        let mut deltas = Vec::new();
+        let full = client
+            .stream(m, key, &user("Hi"), |d| deltas.push(d.to_string()))
+            .await?;
+        Ok((deltas, full))
+    }
+
+    async fn run_against(template: ResponseTemplate) -> Result<(Vec<String>, String), ClientError> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        run(&Client::new().unwrap(), &model(&server.uri()), Some("k")).await
+    }
+
+    async fn error_for(template: ResponseTemplate) -> ClientError {
+        run_against(template).await.unwrap_err()
+    }
+
     #[tokio::test]
-    async fn sends_openai_request_and_returns_reply() {
+    async fn sends_openai_streaming_request() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
@@ -323,9 +454,9 @@ mod tests {
                     {"role": "user", "content": "How are you?"}
                 ],
                 "temperature": 0.5,
-                "stream": false
+                "stream": true
             })))
-            .respond_with(reply("Fine."))
+            .respond_with(sse_reply(&["Fi", "ne."]))
             .expect(1)
             .mount(&server)
             .await;
@@ -338,11 +469,15 @@ mod tests {
             Message::new(Role::Assistant, "Hello!"),
             Message::new(Role::User, "How are you?"),
         ];
+        let mut deltas = Vec::new();
         let out = Client::new()
             .unwrap()
-            .complete(&m, Some("sk-test"), &history)
+            .stream(&m, Some("sk-test"), &history, |d| {
+                deltas.push(d.to_string())
+            })
             .await
             .unwrap();
+        assert_eq!(deltas, ["Fi", "ne."]);
         assert_eq!(out, "Fine.");
     }
 
@@ -353,34 +488,105 @@ mod tests {
             .and(body_json(json!({
                 "model": "test-model",
                 "messages": [{"role": "user", "content": "Hi"}],
-                "stream": false
+                "stream": true
             })))
-            .respond_with(reply("ok"))
+            .respond_with(sse_reply(&["ok"]))
             .mount(&server)
             .await;
 
-        let client = Client::new().unwrap();
-        let out = client
-            .complete(&model(&server.uri()), Some(""), &user("Hi"))
+        let (_, out) = run(&Client::new().unwrap(), &model(&server.uri()), Some(""))
             .await
             .unwrap();
         assert_eq!(out, "ok");
-
         let requests: Vec<Request> = server.received_requests().await.unwrap();
         assert!(requests[0].headers.get("authorization").is_none());
     }
 
-    async fn error_for(template: ResponseTemplate) -> ClientError {
+    #[tokio::test]
+    async fn accepts_plain_json_when_server_ignores_stream() {
+        let (deltas, out) = run_against(json_reply("whole reply")).await.unwrap();
+        assert_eq!(deltas, ["whole reply"]);
+        assert_eq!(out, "whole reply");
+    }
+
+    #[tokio::test]
+    async fn accepts_stream_closed_without_done() {
+        let body = format!("{}{}", delta_event("a"), delta_event("b").trim_end());
+        let (deltas, out) =
+            run_against(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+                .await
+                .unwrap();
+        assert_eq!(deltas, ["a", "b"]);
+        assert_eq!(out, "ab");
+    }
+
+    #[tokio::test]
+    async fn streams_pieces_as_they_arrive() {
+        let ms = Duration::from_millis;
+        let url = streaming_server(vec![
+            (ms(0), delta_event("Hel")),
+            (ms(50), delta_event("lo")),
+            // Split one event (with a multi-byte character) over two writes.
+            (
+                ms(50),
+                "data: {\"choices\":[{\"delta\":{\"content\":\" wö".into(),
+            ),
+            (ms(50), "rld\"}}]}\n\n".into()),
+            (ms(0), DONE_EVENT.into()),
+        ])
+        .await;
+        let (deltas, out) = run(&Client::new().unwrap(), &model(&url), None)
+            .await
+            .unwrap();
+        assert_eq!(deltas, ["Hel", "lo", " wörld"]);
+        assert_eq!(out, "Hello wörld");
+    }
+
+    #[tokio::test]
+    async fn times_out_when_stream_stalls() {
+        let url = streaming_server(vec![
+            (Duration::ZERO, delta_event("partial")),
+            (Duration::from_secs(5), DONE_EVENT.into()),
+        ])
+        .await;
+        let client =
+            Client::with_timeouts(Duration::from_secs(1), Duration::from_millis(200)).unwrap();
+        let mut deltas = Vec::new();
+        let err = client
+            .stream(&model(&url), None, &user("Hi"), |d| {
+                deltas.push(d.to_string())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Timeout(_)), "{err}");
+        assert_eq!(deltas, ["partial"]);
+    }
+
+    #[tokio::test]
+    async fn times_out_when_server_does_not_answer() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(template)
+            .respond_with(sse_reply(&["late"]).set_delay(Duration::from_secs(2)))
             .mount(&server)
             .await;
-        Client::new()
-            .unwrap()
-            .complete(&model(&server.uri()), Some("bad"), &user("Hi"))
-            .await
-            .unwrap_err()
+        let client =
+            Client::with_timeouts(Duration::from_secs(1), Duration::from_millis(200)).unwrap();
+        let err = run(&client, &model(&server.uri()), None).await.unwrap_err();
+        assert!(matches!(err, ClientError::Timeout(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reports_error_event_inside_stream() {
+        let body = format!(
+            "{}data: {{\"error\": {{\"message\": \"overloaded\"}}}}\n\n",
+            delta_event("x")
+        );
+        let err =
+            error_for(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")).await;
+        assert!(
+            matches!(err, ClientError::StreamError(ref m) if m == "overloaded"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -435,27 +641,20 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_malformed_success_responses() {
+        // Not an event stream, no data events at all.
         let err = error_for(ResponseTemplate::new(200).set_body_string("<html>")).await;
         assert!(matches!(err, ClientError::InvalidResponse(_)), "{err}");
 
+        // JSON content type but not a chat completion.
         let err = error_for(ResponseTemplate::new(200).set_body_json(json!({"choices": []}))).await;
         assert!(matches!(err, ClientError::InvalidResponse(_)), "{err}");
-    }
 
-    #[tokio::test]
-    async fn times_out_when_server_is_slow() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(reply("late").set_delay(Duration::from_secs(2)))
-            .mount(&server)
-            .await;
-        let client =
-            Client::with_timeouts(Duration::from_secs(1), Duration::from_millis(200)).unwrap();
-        let err = client
-            .complete(&model(&server.uri()), None, &user("Hi"))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ClientError::Timeout(_)), "{err}");
+        // Event that is not JSON.
+        let err = error_for(
+            ResponseTemplate::new(200).set_body_raw("data: nope\n\n", "text/event-stream"),
+        )
+        .await;
+        assert!(matches!(err, ClientError::InvalidResponse(_)), "{err}");
     }
 
     #[tokio::test]
@@ -464,15 +663,8 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         };
-        let err = Client::new()
-            .unwrap()
-            .complete(
-                &model(&format!("http://127.0.0.1:{port}/v1")),
-                None,
-                &user("Hi"),
-            )
-            .await
-            .unwrap_err();
+        let m = model(&format!("http://127.0.0.1:{port}/v1"));
+        let err = run(&Client::new().unwrap(), &m, None).await.unwrap_err();
         assert!(matches!(err, ClientError::Connect { .. }), "{err}");
     }
 
@@ -484,9 +676,7 @@ mod tests {
             "http://",
             "http://exa mple.com",
         ] {
-            let err = Client::new()
-                .unwrap()
-                .complete(&model(bad), None, &user("Hi"))
+            let err = run(&Client::new().unwrap(), &model(bad), None)
                 .await
                 .unwrap_err();
             assert!(
