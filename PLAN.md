@@ -68,6 +68,9 @@ Suggested order: model-ID list and `/copy` first, formatted replies after that,
 the Homebrew tap once `--version` exists.
 
 ### Small
+- [ ] Nicer startup message: the current banner (`inputoutput · model: name
+      (model @ url)` plus the `/help` line) feels unfinished. Agree on a design
+      with the user first (e.g. version, colours, layout), then build it.
 - [ ] `--version` and `--help` command-line options (needed for bug reports and
       the Homebrew formula).
 - [ ] `/copy`: put the last reply on the clipboard via OSC 52, so it works over
