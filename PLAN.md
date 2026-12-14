@@ -12,17 +12,22 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 - [x] Milestone 3 — token-by-token streaming (44 tests total)
 - [ ] Milestone 4 — model picker, setup wizard, slash commands, multi-line input
   - [x] 4a line editor (reedline): multi-line keys, paste, history, Ctrl+C clears line
-  - [ ] 4b config saving (keep comments)
+  - [x] 4b config saving (keep comments)
   - [ ] 4c startup model picker, `/model`, `/models`
   - [ ] 4d wizard: `/add-model`, `/edit-model`, `/remove-model`
 - [ ] Milestone 5 — polish, README, CI (Linux + macOS)
 
-**Next step:** Milestone 4b (config saving that keeps comments). Notes:
+**Next step:** Milestone 4d (wizard), then 4c (model picker); the user asked about the wizard, so it goes first unless they say otherwise. Notes:
 - Editor is used when stdin is a terminal; piped input uses plain line
   reading (one line per message).
 - Ctrl+C during a reply stops it and keeps the partial reply in the history
   (dropped if nothing arrived). At the editor prompt Ctrl+C clears the line.
 - Without an active model the app exits with a hint; the picker comes in 4c.
+- Saving: `config::save_edits(path, &[Edit::...])` re-reads the file, edits only
+  the affected values via jsonc-parser's CST (comments, formatting and unknown
+  properties stay), validates, then replaces the file atomically (0600,
+  follows symlinks). Its functions carry `#[cfg_attr(not(test), expect(dead_code))]`
+  until 4c/4d use them; remove those attributes then.
 - Testing the editor needs a pseudo-terminal that answers the terminal
   queries reedline sends (`ESC[6n` cursor position, `ESC[c` device attributes).
 
