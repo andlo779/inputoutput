@@ -170,6 +170,9 @@ pub enum Command {
     Clear,
     Help,
     AddModel,
+    /// Switch the active model; optional name.
+    Model(Option<String>),
+    Models,
     /// Optional model name given after the command.
     EditModel(Option<String>),
     RemoveModel(Option<String>),
@@ -193,6 +196,8 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "clear" => Command::Clear,
         "help" => Command::Help,
         "add-model" => Command::AddModel,
+        "model" => Command::Model(arg),
+        "models" => Command::Models,
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
         _ => Command::Unknown(line.to_string()),
@@ -208,6 +213,16 @@ pub struct CommandInfo {
 }
 
 pub const COMMANDS: &[CommandInfo] = &[
+    CommandInfo {
+        name: "/model",
+        description: "switch the model",
+        takes_model: true,
+    },
+    CommandInfo {
+        name: "/models",
+        description: "list the models",
+        takes_model: false,
+    },
     CommandInfo {
         name: "/add-model",
         description: "add a model connection",
@@ -242,6 +257,8 @@ pub const COMMANDS: &[CommandInfo] = &[
 
 pub const HELP: &str = "\
 Commands:
+  /model [name]         switch the model (the conversation continues)
+  /models               list the models
   /add-model            add a model connection (wizard)
   /edit-model [name]    change a model connection
   /remove-model [name]  remove a model connection
@@ -281,6 +298,9 @@ impl Repl<'_> {
     /// Read inputs until end of input, Ctrl+D or `/exit`.
     pub fn run(&mut self, mut input: impl InputSource, mut out: impl Write) -> io::Result<()> {
         let mut session = Session::new();
+        if self.config.active().is_none() && !self.config.models.is_empty() {
+            self.choose_at_startup(&mut out)?;
+        }
         loop {
             input.set_model_names(&names(&self.config));
             let text = match input.read(&prompt(self.config.active()), &mut out)? {
@@ -301,6 +321,8 @@ impl Repl<'_> {
                 }
                 Some(Command::Help) => writeln!(out, "{HELP}")?,
                 Some(Command::AddModel) => self.wizard(&mut out, Self::add_model, None)?,
+                Some(Command::Model(name)) => self.wizard(&mut out, Self::choose_model, name)?,
+                Some(Command::Models) => self.list_models(&mut out)?,
                 Some(Command::EditModel(name)) => self.wizard(&mut out, Self::edit_model, name)?,
                 Some(Command::RemoveModel(name)) => {
                     self.wizard(&mut out, Self::remove_model, name)?
@@ -316,7 +338,12 @@ impl Repl<'_> {
     /// Stream one reply to `out`; Ctrl+C stops it.
     fn reply(&mut self, session: &mut Session, text: &str, out: &mut impl Write) -> io::Result<()> {
         let Some(model) = self.config.active() else {
-            return writeln!(out, "No model selected. Add one with /add-model.\n");
+            let hint = if self.config.models.is_empty() {
+                "Add one with /add-model."
+            } else {
+                "Choose one with /model."
+            };
+            return writeln!(out, "No model selected. {hint}\n");
         };
         let api_key = model.api_key();
 
@@ -369,22 +396,72 @@ impl Repl<'_> {
         }
     }
 
+    /// Models exist but none is active: let the user pick one.
+    fn choose_at_startup(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.ui.is_none() {
+            return writeln!(
+                out,
+                "No model selected. Choose one with /model <name>. Models: {}\n",
+                names(&self.config).join(", ")
+            );
+        }
+        self.wizard(out, Self::choose_model, None)
+    }
+
+    fn list_models(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.config.models.is_empty() {
+            return writeln!(out, "No models configured. Add one with /add-model.\n");
+        }
+        let width = self
+            .config
+            .models
+            .iter()
+            .map(|m| m.name.chars().count())
+            .max()
+            .unwrap_or(0);
+        for m in &self.config.models {
+            let mark = if m.name == self.config.active_model {
+                '*'
+            } else {
+                ' '
+            };
+            let pad = width - m.name.chars().count();
+            writeln!(
+                out,
+                "{mark} {}{:pad$}  {} @ {}",
+                m.name, "", m.model, m.base_url
+            )?;
+        }
+        writeln!(out)
+    }
+
     /// Run a wizard step with Ctrl+C routed to "cancel" instead of "quit".
-    /// The step returns the edits to save and a message to show.
+    /// The step returns the edits to save and a message to show. Without a
+    /// terminal a step still runs, but fails as soon as it needs to ask
+    /// something (so `/model <name>` works in scripts).
     fn wizard(
         &mut self,
         out: &mut impl Write,
         step: fn(&Config, &mut dyn Ui, Option<String>) -> io::Result<WizardResult>,
         arg: Option<String>,
     ) -> io::Result<()> {
-        let Some(ui) = self.ui.as_mut() else {
-            return writeln!(out, "This command needs an interactive terminal.");
+        let result = match self.ui.as_mut() {
+            Some(ui) => {
+                self.interrupts.capture();
+                let result = step(&self.config, ui.as_mut(), arg);
+                self.interrupts.release();
+                result
+            }
+            None => step(&self.config, &mut NoTerminal, arg),
         };
-        self.interrupts.capture();
-        let result = step(&self.config, ui.as_mut(), arg);
-        self.interrupts.release();
+        let result = match result {
+            Err(e) if e.get_ref().is_some_and(|e| e.is::<NeedsTerminal>()) => {
+                return writeln!(out, "This command needs an interactive terminal.\n");
+            }
+            result => result?,
+        };
 
-        let (edits, done) = match result? {
+        let (edits, done) = match result {
             WizardResult::Cancelled => return writeln!(out, "Cancelled, nothing changed.\n"),
             WizardResult::Message(msg) => return writeln!(out, "{msg}\n"),
             WizardResult::Save { edits, done } => (edits, done),
@@ -398,6 +475,33 @@ impl Repl<'_> {
             }
             Err(e) => writeln!(out, "error: {e}\nNothing was changed.\n"),
         }
+    }
+
+    fn choose_model(
+        config: &Config,
+        ui: &mut dyn Ui,
+        arg: Option<String>,
+    ) -> io::Result<WizardResult> {
+        let Some(picked) = pick(config, ui, arg, "Which model do you want to use?")? else {
+            return Ok(WizardResult::Cancelled);
+        };
+        let model = match picked {
+            Picked::Model(m) => m,
+            Picked::Message(msg) => return Ok(WizardResult::Message(msg)),
+        };
+        if config.active_model == model.name {
+            return Ok(WizardResult::Message(format!(
+                "Already using \"{}\".",
+                model.name
+            )));
+        }
+        Ok(WizardResult::Save {
+            edits: vec![OwnedEdit::SetActive(model.name.clone())],
+            done: format!(
+                "Now using \"{}\" ({} @ {}).",
+                model.name, model.model, model.base_url
+            ),
+        })
     }
 
     fn add_model(config: &Config, ui: &mut dyn Ui, _: Option<String>) -> io::Result<WizardResult> {
@@ -497,6 +601,43 @@ impl Repl<'_> {
         }
         Ok(WizardResult::Save { edits, done })
     }
+}
+
+/// Marker error: a step needed to ask something without a terminal.
+#[derive(Debug)]
+struct NeedsTerminal;
+
+impl std::fmt::Display for NeedsTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this command needs an interactive terminal")
+    }
+}
+
+impl std::error::Error for NeedsTerminal {}
+
+/// The [`Ui`] used without a terminal: every question fails.
+struct NoTerminal;
+
+impl NoTerminal {
+    fn fail<T>() -> wizard::Answer<T> {
+        Err(io::Error::other(NeedsTerminal))
+    }
+}
+
+impl Ui for NoTerminal {
+    fn text(&mut self, _: &str, _: &str) -> wizard::Answer<String> {
+        Self::fail()
+    }
+    fn secret(&mut self, _: &str) -> wizard::Answer<String> {
+        Self::fail()
+    }
+    fn select(&mut self, _: &str, _: &[String], _: usize) -> wizard::Answer<usize> {
+        Self::fail()
+    }
+    fn confirm(&mut self, _: &str, _: bool) -> wizard::Answer<bool> {
+        Self::fail()
+    }
+    fn note(&mut self, _: &str) {}
 }
 
 pub enum WizardResult {
@@ -648,6 +789,12 @@ mod tests {
         assert_eq!(parse_command("hello /exit"), None);
         assert_eq!(parse_command("/exit\nand more text"), None);
         assert_eq!(parse_command("/add-model"), Some(Command::AddModel));
+        assert_eq!(parse_command("/model"), Some(Command::Model(None)));
+        assert_eq!(
+            parse_command("/model  local llama "),
+            Some(Command::Model(Some("local llama".into())))
+        );
+        assert_eq!(parse_command("/models"), Some(Command::Models));
         assert_eq!(parse_command("/edit-model"), Some(Command::EditModel(None)));
         assert_eq!(
             parse_command("/edit-model  my model "),
@@ -870,6 +1017,15 @@ mod tests {
         /// Run the REPL on `input` with scripted wizard answers; returns
         /// the output.
         fn run(&self, input: &str, answers: Vec<A>) -> String {
+            self.run_with(input, Some(Box::new(ScriptedUi::new(answers))))
+        }
+
+        /// Run without a terminal (piped input).
+        fn run_plain(&self, input: &str) -> String {
+            self.run_with(input, None)
+        }
+
+        fn run_with(&self, input: &str, ui: Option<Box<dyn Ui>>) -> String {
             let (_tx, interrupts) = Interrupts::manual();
             let mut repl = Repl {
                 rt: &self.rt,
@@ -878,7 +1034,7 @@ mod tests {
                 config_path: self.path.clone(),
                 interactive: false,
                 interrupts,
-                ui: Some(Box::new(ScriptedUi::new(answers))),
+                ui,
             };
             let mut out = Vec::new();
             repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
@@ -1070,5 +1226,117 @@ mod tests {
                 .unwrap()
                 .contains("needs an interactive terminal")
         );
+    }
+
+    const NONE_ACTIVE: &str = r#"{
+  "active_model": "",
+  "models": [
+    { "name": "a", "base_url": "http://127.0.0.1:9/v1", "model": "ma" },
+    { "name": "b", "base_url": "http://127.0.0.1:9/v1", "model": "mb" }
+  ]
+}
+"#;
+
+    #[test]
+    fn model_switch_keeps_the_conversation() {
+        let rt = Runtime::new().unwrap();
+        let (one, two) = rt.block_on(async { (echo_server().await, echo_server().await) });
+        let fx = Fixture::new(&format!(
+            r#"{{
+  "active_model": "a", // keep me
+  "models": [
+    {{ "name": "a", "base_url": "{}", "model": "ma" }},
+    {{ "name": "b", "base_url": "{}", "model": "mb" }}
+  ]
+}}"#,
+            one.uri(),
+            two.uri()
+        ));
+        // Without a terminal: a named switch needs no questions.
+        let out = fx.run_plain("hi\n/model b\nagain\n");
+        assert!(out.contains("[a] ❯ reply 1"), "{out}");
+        assert!(
+            out.contains(&format!("Now using \"b\" (mb @ {}).", two.uri())),
+            "{out}"
+        );
+        // Server two got the whole history: hi, reply, again.
+        assert!(out.contains("[b] ❯ reply 3"), "{out}");
+        assert_eq!(rt.block_on(two.received_requests()).unwrap().len(), 1);
+        assert_eq!(fx.config().active_model, "b");
+        assert!(fx.text().contains("// keep me"));
+    }
+
+    #[test]
+    fn model_without_name_asks() {
+        let fx = Fixture::new(TWO_MODELS);
+        let out = fx.run(
+            "/model\n/model b\n/model zzz\n/model\n",
+            vec![A::Pick(1), A::Cancel],
+        );
+        assert!(out.contains("Now using \"b\""), "{out}");
+        // Switching to the active one saves nothing.
+        assert_eq!(out.matches("Saved to").count(), 1, "{out}");
+        assert!(out.contains("Already using \"b\"."), "{out}");
+        assert!(
+            out.contains("No model named \"zzz\". Models: a, b"),
+            "{out}"
+        );
+        assert!(out.contains("Cancelled, nothing changed."), "{out}");
+        assert_eq!(fx.config().active_model, "b");
+    }
+
+    #[test]
+    fn model_without_name_needs_a_terminal() {
+        let fx = Fixture::new(TWO_MODELS);
+        let out = fx.run_plain("/model\n");
+        assert!(out.contains("needs an interactive terminal"), "{out}");
+        assert_eq!(fx.text(), TWO_MODELS);
+    }
+
+    #[test]
+    fn models_lists_and_marks_the_active_one() {
+        let fx = Fixture::new(
+            r#"{"active_model": "b", "models": [
+              {"name": "long name", "base_url": "http://h/v1", "model": "m1"},
+              {"name": "b", "base_url": "http://h/v1", "model": "m2"}]}"#,
+        );
+        let out = fx.run_plain("/models\n");
+        assert!(
+            out.contains("  long name  m1 @ http://h/v1\n* b          m2 @ http://h/v1\n\n"),
+            "{out}"
+        );
+        let out = Fixture::new("{}").run_plain("/models\n");
+        assert!(out.contains("No models configured."), "{out}");
+    }
+
+    #[test]
+    fn startup_asks_for_a_model_when_none_is_active() {
+        let fx = Fixture::new(NONE_ACTIVE);
+        let out = fx.run("", vec![A::Pick(1)]);
+        assert!(out.starts_with("Now using \"b\""), "{out}");
+        assert_eq!(fx.config().active_model, "b");
+    }
+
+    #[test]
+    fn startup_cancel_leaves_no_model() {
+        let fx = Fixture::new(NONE_ACTIVE);
+        let out = fx.run("hi\n", vec![A::Cancel]);
+        assert!(out.starts_with("Cancelled, nothing changed."), "{out}");
+        assert!(
+            out.contains("[no model] ❯ No model selected. Choose one with /model."),
+            "{out}"
+        );
+        assert_eq!(fx.text(), NONE_ACTIVE);
+    }
+
+    #[test]
+    fn startup_without_terminal_shows_a_hint() {
+        let fx = Fixture::new(NONE_ACTIVE);
+        let out = fx.run_plain("/model a\n");
+        assert!(
+            out.starts_with("No model selected. Choose one with /model <name>. Models: a, b"),
+            "{out}"
+        );
+        assert!(out.contains("Now using \"a\""), "{out}");
     }
 }

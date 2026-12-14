@@ -10,7 +10,7 @@ mod wizard;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 
 fn main() -> ExitCode {
     match run() {
@@ -48,16 +48,13 @@ fn run() -> anyhow::Result<()> {
         None if loaded.config.models.is_empty() => {
             println!("inputoutput · no models configured yet. Add one with /add-model.");
         }
+        None if loaded.config.active_model.is_empty() => {
+            println!("inputoutput · no model selected");
+        }
         None => {
-            let names: Vec<_> = loaded
-                .config
-                .models
-                .iter()
-                .map(|m| m.name.as_str())
-                .collect();
-            bail!(
-                "no active model selected. Set \"active_model\" in {path} to one of: {}",
-                names.join(", ")
+            println!(
+                "inputoutput · the active model \"{}\" is not in the model list",
+                loaded.config.active_model
             );
         }
     }
