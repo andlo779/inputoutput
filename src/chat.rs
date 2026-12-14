@@ -1,6 +1,6 @@
 //! Chat session (in-memory history), Ctrl+C handling and the line-based REPL.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,6 +9,7 @@ use tokio::sync::watch;
 
 use crate::client::{Client, ClientError, Message, Role};
 use crate::config::ModelConfig;
+use crate::input::{Input, InputSource};
 
 /// Conversation history for the current session only.
 #[derive(Debug, Default)]
@@ -163,9 +164,13 @@ pub enum Command {
     Unknown(String),
 }
 
-/// Parse a slash command. Returns `None` for normal chat input.
+/// Parse a slash command. Returns `None` for normal chat input, including
+/// any multi-line text.
 pub fn parse_command(line: &str) -> Option<Command> {
     let line = line.trim();
+    if line.contains('\n') {
+        return None;
+    }
     let name = line
         .strip_prefix('/')?
         .split_whitespace()
@@ -183,7 +188,15 @@ pub const HELP: &str = "\
 Commands:
   /clear   start a new conversation
   /help    show this help
-  /exit    quit (or press Ctrl+D)";
+  /exit    quit (or press Ctrl+D)
+
+Keys:
+  Enter                 send
+  Shift+Enter           new line (terminals with the kitty keyboard protocol)
+  Alt+Enter, Ctrl+J     new line (every terminal)
+  \\ then Enter          continue on the next line
+  Up / Down             move between lines, recall earlier inputs
+  Ctrl+C                stop the current reply / clear the input";
 
 pub fn prompt(model: &ModelConfig) -> String {
     format!("[{}] ❯ ", model.name)
@@ -200,20 +213,16 @@ pub struct Repl<'a> {
 }
 
 impl Repl<'_> {
-    /// Read lines from `input` until EOF or `/exit`.
-    pub fn run(&mut self, mut input: impl BufRead, mut out: impl Write) -> io::Result<()> {
+    /// Read inputs until end of input, Ctrl+D or `/exit`.
+    pub fn run(&mut self, mut input: impl InputSource, mut out: impl Write) -> io::Result<()> {
         let mut session = Session::new();
-        let mut line = String::new();
         loop {
-            write!(out, "{}", prompt(self.model))?;
-            out.flush()?;
-
-            line.clear();
-            if input.read_line(&mut line)? == 0 {
-                writeln!(out)?;
-                return Ok(());
-            }
-            let text = line.trim();
+            let text = match input.read(&prompt(self.model), &mut out)? {
+                Input::Text(text) => text,
+                Input::Interrupted => continue,
+                Input::Eof => return Ok(()),
+            };
+            let text = text.trim();
             if text.is_empty() {
                 continue;
             }
@@ -288,6 +297,7 @@ impl Repl<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::PlainInput;
     use crate::test_support::{DONE_EVENT, delta_event, streaming_server};
     use serde_json::Value;
     use std::time::Duration;
@@ -361,6 +371,7 @@ mod tests {
             Some(Command::Unknown("/nope".into()))
         );
         assert_eq!(parse_command("hello /exit"), None);
+        assert_eq!(parse_command("/exit\nand more text"), None);
     }
 
     #[tokio::test]
@@ -476,7 +487,7 @@ mod tests {
         let input = "hi\n\nthere\nfail\n/clear\nfresh\n/bogus\n/exit\nnever sent\n";
         let mut out = Vec::new();
         repl(&rt, &client, &m, interrupts)
-            .run(input.as_bytes(), &mut out)
+            .run(PlainInput(input.as_bytes()), &mut out)
             .unwrap();
         let out = String::from_utf8(out).unwrap();
 
@@ -513,7 +524,7 @@ mod tests {
 
         let mut out = Vec::new();
         repl(&rt, &client, &m, interrupts)
-            .run("hi\n/help\n".as_bytes(), &mut out)
+            .run(PlainInput("hi\n/help\n".as_bytes()), &mut out)
             .unwrap();
         let out = String::from_utf8(out).unwrap();
         let p = "[mock] ❯ ";
@@ -528,7 +539,7 @@ mod tests {
         let (_tx, interrupts) = Interrupts::manual();
         let mut out = Vec::new();
         repl(&rt, &client, &m, interrupts)
-            .run(&b""[..], &mut out)
+            .run(PlainInput(&b""[..]), &mut out)
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "[mock] ❯ \n");
     }

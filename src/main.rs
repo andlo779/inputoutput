@@ -1,6 +1,7 @@
 mod chat;
 mod client;
 mod config;
+mod input;
 mod sse;
 #[cfg(test)]
 mod test_support;
@@ -50,10 +51,14 @@ fn run() -> anyhow::Result<()> {
         "inputoutput · model: {} ({} @ {})",
         model.name, model.model, model.base_url
     );
-    if api_key.is_none() {
-        println!("Note: no API key found for this model (api_key / api_key_env).");
+    if let Some(var) = model.api_key_env.as_deref().filter(|v| !v.is_empty())
+        && api_key.is_none()
+    {
+        println!(
+            "Note: environment variable {var} is not set; sending requests without an API key."
+        );
     }
-    println!("Type /help for commands. Ctrl+C stops a reply; /exit or Ctrl+D quits.\n");
+    println!("Type /help for commands and keys. /exit or Ctrl+D quits.\n");
 
     let rt = tokio::runtime::Runtime::new().context("could not start async runtime")?;
     let client = client::Client::new()?;
@@ -66,6 +71,10 @@ fn run() -> anyhow::Result<()> {
         interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
         interrupts,
     };
-    repl.run(io::stdin().lock(), io::stdout().lock())?;
+    if io::stdin().is_terminal() {
+        repl.run(input::EditorInput::new()?, io::stdout().lock())?;
+    } else {
+        repl.run(input::PlainInput(io::stdin().lock()), io::stdout().lock())?;
+    }
     Ok(())
 }
