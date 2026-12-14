@@ -1,5 +1,6 @@
 mod chat;
 mod client;
+mod clipboard;
 mod config;
 mod input;
 mod sse;

@@ -9,6 +9,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
 use crate::client::{Client, ClientError, Message, Role};
+use crate::clipboard;
 use crate::config::{self, Config, Edit, ModelConfig};
 use crate::input::{Input, InputSource};
 use crate::wizard::{self, ListModels, Ui};
@@ -173,6 +174,8 @@ pub enum Command {
     /// Switch the active model; optional name.
     Model(Option<String>),
     Models,
+    /// Copy the last reply; optional `code` for its last code block.
+    Copy(Option<String>),
     /// Optional model name given after the command.
     EditModel(Option<String>),
     RemoveModel(Option<String>),
@@ -198,6 +201,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "add-model" => Command::AddModel,
         "model" => Command::Model(arg),
         "models" => Command::Models,
+        "copy" => Command::Copy(arg),
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
         _ => Command::Unknown(line.to_string()),
@@ -239,6 +243,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: true,
     },
     CommandInfo {
+        name: "/copy",
+        description: "copy the last reply (/copy code: its last code block)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/clear",
         description: "start a new conversation",
         takes_model: false,
@@ -259,6 +268,7 @@ pub const HELP: &str = "\
 Commands:
   /model [name]         switch the model (the conversation continues)
   /models               list the models
+  /copy [code]          copy the last reply (or its last code block)
   /add-model            add a model connection (wizard)
   /edit-model [name]    change a model connection
   /remove-model [name]  remove a model connection
@@ -323,6 +333,7 @@ impl Repl<'_> {
                 Some(Command::AddModel) => self.wizard(&mut out, Self::add_model, None)?,
                 Some(Command::Model(name)) => self.wizard(&mut out, Self::choose_model, name)?,
                 Some(Command::Models) => self.list_models(&mut out)?,
+                Some(Command::Copy(what)) => self.copy(&session, what.as_deref(), &mut out)?,
                 Some(Command::EditModel(name)) => self.wizard(&mut out, Self::edit_model, name)?,
                 Some(Command::RemoveModel(name)) => {
                     self.wizard(&mut out, Self::remove_model, name)?
@@ -406,6 +417,40 @@ impl Repl<'_> {
             );
         }
         self.wizard(out, Self::choose_model, None)
+    }
+
+    /// Put the last reply (or its last code block) on the clipboard.
+    fn copy(&self, session: &Session, what: Option<&str>, out: &mut impl Write) -> io::Result<()> {
+        if !self.interactive {
+            return writeln!(out, "/copy needs an interactive terminal.\n");
+        }
+        let Some(reply) = session
+            .history
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+        else {
+            return writeln!(out, "Nothing to copy yet.\n");
+        };
+        let (text, label) = match what {
+            None => (reply.content.clone(), "the last reply"),
+            Some("code") => match clipboard::last_code_block(&reply.content) {
+                Some(code) => (code, "the last code block"),
+                None => return writeln!(out, "The last reply has no code block.\n"),
+            },
+            Some(other) => {
+                return writeln!(
+                    out,
+                    "Unknown /copy option \"{other}\". Use /copy or /copy code.\n"
+                );
+            }
+        };
+        write!(out, "{}", clipboard::osc52(&text))?;
+        writeln!(
+            out,
+            "Copied {label} to the clipboard ({} characters).\n",
+            text.chars().count()
+        )
     }
 
     fn list_models(&self, out: &mut impl Write) -> io::Result<()> {
@@ -825,6 +870,11 @@ mod tests {
             Some(Command::Model(Some("local llama".into())))
         );
         assert_eq!(parse_command("/models"), Some(Command::Models));
+        assert_eq!(parse_command("/copy"), Some(Command::Copy(None)));
+        assert_eq!(
+            parse_command("/copy code"),
+            Some(Command::Copy(Some("code".into())))
+        );
         assert_eq!(parse_command("/edit-model"), Some(Command::EditModel(None)));
         assert_eq!(
             parse_command("/edit-model  my model "),
@@ -1426,5 +1476,68 @@ mod tests {
         assert_eq!(result, Err("stopped".to_string()));
         assert!(started.elapsed() >= Duration::from_millis(150));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn copy_sends_the_reply_to_the_terminal_clipboard() {
+        let rt = Runtime::new().unwrap();
+        let reply = "Use this:\n```sh\nls -la\n```\nDone.";
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            let sse = format!("{}{DONE_EVENT}", delta_event(reply));
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+                .mount(&server)
+                .await;
+            server
+        });
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let (_tx, interrupts) = Interrupts::manual();
+        let mut repl = repl(&rt, &client, &m, interrupts);
+        repl.interactive = true;
+        let mut out = Vec::new();
+        repl.run(
+            PlainInput("/copy\nhi\n/copy\n/copy code\n/copy all\n".as_bytes()),
+            &mut out,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+
+        assert!(out.contains("Nothing to copy yet."), "{out}");
+        let whole = clipboard::osc52(reply);
+        assert!(
+            out.contains(&format!(
+                "{whole}Copied the last reply to the clipboard ({} characters).",
+                reply.chars().count()
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "{}Copied the last code block to the clipboard (6 characters).",
+                clipboard::osc52("ls -la")
+            )),
+            "{out}"
+        );
+        assert!(out.contains("Unknown /copy option \"all\"."), "{out}");
+    }
+
+    #[test]
+    fn copy_needs_a_terminal() {
+        let rt = Runtime::new().unwrap();
+        let client = Client::new().unwrap();
+        let m = model("http://127.0.0.1:9");
+        let (_tx, interrupts) = Interrupts::manual();
+        let mut out = Vec::new();
+        repl(&rt, &client, &m, interrupts)
+            .run(PlainInput("/copy\n".as_bytes()), &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("/copy needs an interactive terminal."),
+            "{out}"
+        );
+        assert!(!out.contains("\x1b]52"), "{out}");
     }
 }

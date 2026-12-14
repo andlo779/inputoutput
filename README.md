@@ -155,6 +155,7 @@ the part that arrived stays in the conversation.
 |---|---|
 | `/model [name]` | Switch the model. Without a name you get a list. The conversation continues. |
 | `/models` | List the models; `*` marks the active one. |
+| `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
 | `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
 | `/edit-model [name]` | Change a model. |
 | `/remove-model [name]` | Remove a model. |
@@ -186,6 +187,14 @@ terminals use Alt+Enter or Ctrl+J.
 **Alt on macOS:** in Terminal.app and iTerm2, Alt+Enter needs "Use Option as
 Meta key" (Terminal.app: Settings → Profiles → Keyboard; iTerm2: Profiles →
 Keys → Left Option key: Esc+). Ctrl+J always works.
+
+### Copying replies
+
+`/copy` asks the terminal to put the text on the clipboard (OSC 52), so it
+also works over SSH and in containers. Most modern terminals support this
+(kitty, WezTerm, Ghostty, foot, Alacritty, iTerm2, Windows Terminal); some
+ask first or have it turned off. Terminal.app on macOS doesn't support it.
+Inside tmux, it needs `set -g set-clipboard on`.
 
 ## Piped input
 
