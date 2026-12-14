@@ -8,14 +8,16 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 - [x] Requirements gathered and design decisions made (see below)
 - [x] Rust toolchain installed by the user (see "Tooling setup (Linux)")
 - [x] Milestone 1 — scaffold + config loading/creation with tests (17 tests, clippy/fmt clean)
-- [ ] Milestone 2 — non-streaming OpenAI client + basic REPL
+- [x] Milestone 2 — non-streaming OpenAI client + basic REPL (32 tests total)
 - [ ] Milestone 3 — token-by-token streaming
 - [ ] Milestone 4 — model picker, setup wizard, slash commands, multi-line input
 - [ ] Milestone 5 — polish, README, CI (Linux + macOS)
 
-**Next step:** Milestone 2. Note: `serde_json` was removed in M1 because it was
-unused; add it back for the API client. Config saving (needed for `/model`)
-is not implemented yet; it belongs to M4.
+**Next step:** Milestone 3 (streaming + Ctrl+C cancel). Notes:
+- M2 REPL reads plain stdin lines; reedline replaces it in M4.
+- Without an active model the app exits with a hint; the picker comes in M4.
+- Config saving (needed for `/model`) is still open; it belongs to M4.
+- Ctrl+C currently kills the process; M3 makes it cancel the reply only.
 
 ---
 
@@ -166,6 +168,14 @@ src/
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default
 ```
 This installs `rustc`, `cargo`, `rustfmt` and `clippy`.
+
+Then add the standard library sources. rust-analyzer (editor support) needs
+them; without them the editor marks valid code (`Ok`, `None`, ...) as errors:
+```sh
+rustup component add rust-src
+```
+On this dev machine the toolchain lives in `/usr/local/rustup` (owned by root,
+no `sudo`), so `rust-src` must be added as root. Done 2026-12-14.
 
 ### 3. Load Rust into your shell (zsh)
 ```sh
