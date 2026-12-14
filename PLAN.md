@@ -28,7 +28,7 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
         job was cancelled once while waiting for a runner, a re-run fixed it)
         Tested: Linux aarch64 binary here, macOS arm64 binary by the user (M5 Pro).
 
-**Next step:** pick from the Todo list below (suggested: `/copy`). Notes:
+**Next step:** pick from the Todo list below (suggested: the startup message). Notes:
 - The repo is SHA-1. The first GitHub repo was created as SHA-256 (GitHub
   preview since 2026-12-01) and `actions/checkout` couldn't fetch it, so the
   history was converted with `git fast-export | git fast-import` and pushed to
@@ -73,8 +73,9 @@ the Homebrew tap once `--version` exists.
       with the user first (e.g. version, colours, layout), then build it.
 - [ ] `--version` and `--help` command-line options (needed for bug reports and
       the Homebrew formula).
-- [ ] `/copy`: put the last reply on the clipboard via OSC 52, so it works over
-      SSH and in containers too.
+- [x] `/copy`: put the last reply on the clipboard via OSC 52, so it works over
+      SSH and in containers too. `/copy code` copies the last code block
+      (`src/clipboard.rs`). Not done: `/copy N` for older replies.
 - [ ] `/retry`: send the last message again (after an error or a weak answer).
 
 ### Medium
