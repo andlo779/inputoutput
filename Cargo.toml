@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 dirs = "7.0.0"
-jsonc-parser = { version = "0.34.2", features = ["serde"] }
+jsonc-parser = { version = "0.34.2", features = ["serde", "cst"] }
 reedline = "0.53.0"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }

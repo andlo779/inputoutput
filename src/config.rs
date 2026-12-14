@@ -211,19 +211,7 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let config = parse(&text).map_err(|message| ConfigError::Parse {
-        path: path.to_path_buf(),
-        message,
-    })?;
-    let problems = config.problems();
-    if problems.is_empty() {
-        Ok(config)
-    } else {
-        Err(ConfigError::Invalid {
-            path: path.to_path_buf(),
-            problems,
-        })
-    }
+    validated(path, &text)
 }
 
 /// Parse JSON/JSONC text. An empty file is treated as an empty config.
@@ -271,6 +259,190 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = options.open(path)?;
     file.write_all(contents)?;
     file.sync_all()
+}
+
+/// A change to the config file made from inside the app.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
+)]
+pub enum Edit<'a> {
+    /// Set `active_model` (empty string = none).
+    SetActive(&'a str),
+    /// Append a model entry to `models`.
+    AddModel(&'a ModelConfig),
+    /// Replace the fields of the entry named `name` with `model`'s values.
+    /// Fields that are `None` are removed; unknown properties are kept.
+    UpdateModel {
+        name: &'a str,
+        model: &'a ModelConfig,
+    },
+    /// Remove the entry named `name`.
+    RemoveModel(&'a str),
+}
+
+/// Apply `edits` to the file at `path` and return the new config.
+///
+/// The file is re-read first, so manual changes made while the app runs are
+/// kept. Only the affected values change: comments, formatting and unknown
+/// properties stay as they are. The result is validated before anything is
+/// written, and the file is replaced atomically with `0600` permissions.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
+)]
+pub fn save_edits(path: &Path, edits: &[Edit]) -> Result<Config, ConfigError> {
+    let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        action: "could not read",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let new_text = apply_edits(&text, edits).map_err(|message| ConfigError::Parse {
+        path: path.to_path_buf(),
+        message,
+    })?;
+    let config = validated(path, &new_text)?;
+    replace_file(path, new_text.as_bytes()).map_err(|source| ConfigError::Io {
+        action: "could not write",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(config)
+}
+
+/// Apply `edits` to config text, keeping comments and formatting.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
+)]
+pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
+    use jsonc_parser::cst::{CstInputValue, CstRootNode};
+
+    let source = if text.trim().is_empty() { "{}\n" } else { text };
+    let root = CstRootNode::parse(source, &Default::default()).map_err(|e| e.to_string())?;
+    let obj = root
+        .object_value()
+        .ok_or("the config must be a JSON object")?;
+
+    let models = || -> Result<jsonc_parser::cst::CstArray, String> {
+        match obj.get("models") {
+            Some(prop) => prop
+                .array_value()
+                .ok_or_else(|| "\"models\" must be a list".into()),
+            None => {
+                obj.append("models", CstInputValue::Array(Vec::new()));
+                Ok(obj.array_value("models").expect("just added"))
+            }
+        }
+    };
+    let find = |name: &str| -> Result<jsonc_parser::cst::CstObject, String> {
+        models()?
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.as_object())
+            .find(|m| {
+                m.get("name")
+                    .and_then(|p| p.value())
+                    .and_then(|v| v.as_string_lit())
+                    .and_then(|s| s.decoded_value().ok())
+                    .is_some_and(|n| n == name)
+            })
+            .ok_or_else(|| format!("no model named \"{name}\" in the config"))
+    };
+
+    for edit in edits {
+        match *edit {
+            Edit::SetActive(name) => match obj.get("active_model") {
+                Some(prop) => prop.set_value(name.into()),
+                None => {
+                    obj.insert(0, "active_model", name.into());
+                }
+            },
+            Edit::AddModel(model) => {
+                let fields = model_fields(model)
+                    .into_iter()
+                    .filter_map(|(k, v)| Some((k.to_string(), v?)))
+                    .collect();
+                models()?.append(CstInputValue::Object(fields));
+            }
+            Edit::UpdateModel { name, model } => {
+                let entry = find(name)?;
+                for (key, value) in model_fields(model) {
+                    match (entry.get(key), value) {
+                        (Some(prop), Some(v)) => prop.set_value(v),
+                        (Some(prop), None) => prop.remove(),
+                        (None, Some(v)) => {
+                            entry.append(key, v);
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            Edit::RemoveModel(name) => find(name)?.remove(),
+        }
+    }
+    Ok(root.to_string())
+}
+
+/// The known fields of a model entry in file order; `None` = not set.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
+)]
+fn model_fields(m: &ModelConfig) -> Vec<(&'static str, Option<jsonc_parser::cst::CstInputValue>)> {
+    use jsonc_parser::cst::CstInputValue;
+    let s = |v: &Option<String>| v.as_deref().map(CstInputValue::from);
+    vec![
+        ("name", Some(m.name.as_str().into())),
+        ("base_url", Some(m.base_url.as_str().into())),
+        ("model", Some(m.model.as_str().into())),
+        ("api_key", s(&m.api_key)),
+        ("api_key_env", s(&m.api_key_env)),
+        (
+            "temperature",
+            m.temperature.map(|t| CstInputValue::Number(t.to_string())),
+        ),
+        ("system_prompt", s(&m.system_prompt)),
+    ]
+}
+
+fn validated(path: &Path, text: &str) -> Result<Config, ConfigError> {
+    let config = parse(text).map_err(|message| ConfigError::Parse {
+        path: path.to_path_buf(),
+        message,
+    })?;
+    let problems = config.problems();
+    if problems.is_empty() {
+        Ok(config)
+    } else {
+        Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            problems,
+        })
+    }
+}
+
+/// Atomically replace `path` (following symlinks) with `contents`: write a
+/// private temp file next to it, then rename it over the original.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /model and the wizard (milestone 4c/4d)")
+)]
+fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let target = fs::canonicalize(path)?;
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let result = write_private(&tmp, contents).and_then(|()| fs::rename(&tmp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -505,5 +677,272 @@ mod tests {
         m.api_key = None;
         m.api_key_env = Some("UNSET_VAR".into());
         assert_eq!(m.api_key_with(lookup), None);
+    }
+
+    // ----- saving (edits that keep comments) -----
+
+    /// Every `// ...` comment (ignoring the `//` in `http://`).
+    fn comment_lines(text: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|l| {
+                let i = l
+                    .match_indices("//")
+                    .map(|(i, _)| i)
+                    .find(|&i| i == 0 || &l[i - 1..i] != ":")?;
+                Some(l[i..].trim().to_string())
+            })
+            .collect()
+    }
+
+    fn full_model(name: &str) -> ModelConfig {
+        ModelConfig {
+            name: name.into(),
+            base_url: "http://localhost:11434/v1".into(),
+            model: "llama3.1".into(),
+            api_key: None,
+            api_key_env: None,
+            temperature: Some(0.2),
+            system_prompt: Some("Answer briefly.".into()),
+        }
+    }
+
+    const HAND_EDITED: &str = r#"{
+  // my settings
+  "active_model": "a",
+  "models": [
+    {
+      "name": "a",   // first
+      "base_url": "http://h1/v1",
+      "model": "m1",
+      "x_custom": [1, 2, 3], /* unknown, must survive */
+      "system_prompt": "old",
+    },
+    {
+      "name": "b",
+      "base_url": "http://h2/v1",
+      "model": "m2"
+    }
+  ],
+  // trailing comment
+}
+"#;
+
+    #[test]
+    fn set_active_keeps_everything_else() {
+        let out = apply_edits(DEFAULT_TEMPLATE, &[Edit::SetActive("other")]).unwrap();
+        assert_eq!(comment_lines(&out), comment_lines(DEFAULT_TEMPLATE));
+        assert_eq!(
+            out,
+            DEFAULT_TEMPLATE.replacen(
+                r#""active_model": "gpt-4o-mini""#,
+                r#""active_model": "other""#,
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn add_model_to_template_keeps_comments() {
+        let new = full_model("local");
+        let out = apply_edits(DEFAULT_TEMPLATE, &[Edit::AddModel(&new)]).unwrap();
+        assert_eq!(comment_lines(&out), comment_lines(DEFAULT_TEMPLATE));
+        let cfg = parse(&out).unwrap();
+        assert_eq!(cfg.models.len(), 2);
+        assert_eq!(cfg.models[1], new);
+        // Lands before the commented-out example, not inside it.
+        assert!(out.find("\"local\"").unwrap() < out.find("// Example").unwrap());
+    }
+
+    #[test]
+    fn add_model_skips_unset_fields() {
+        let mut new = full_model("x");
+        new.temperature = None;
+        new.system_prompt = None;
+        let out = apply_edits("{}", &[Edit::AddModel(&new)]).unwrap();
+        assert!(
+            !out.contains("temperature") && !out.contains("system_prompt"),
+            "{out}"
+        );
+        assert_eq!(parse(&out).unwrap().models, [new]);
+    }
+
+    #[test]
+    fn update_model_changes_only_known_fields() {
+        let mut changed = full_model("a");
+        changed.base_url = "http://new/v1".into();
+        changed.system_prompt = None; // remove
+        changed.api_key_env = Some("A_KEY".into()); // add
+        let out = apply_edits(
+            HAND_EDITED,
+            &[Edit::UpdateModel {
+                name: "a",
+                model: &changed,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(comment_lines(&out), comment_lines(HAND_EDITED));
+        assert!(
+            out.contains(r#""x_custom": [1, 2, 3], /* unknown, must survive */"#),
+            "{out}"
+        );
+        assert!(!out.contains("system_prompt"), "{out}");
+        let cfg = parse(&out).unwrap();
+        assert_eq!(cfg.models[0], changed);
+        assert_eq!(cfg.models[1].name, "b");
+    }
+
+    #[test]
+    fn update_can_rename_and_set_active() {
+        let renamed = ModelConfig {
+            name: "b2".into(),
+            ..parse(HAND_EDITED).unwrap().models[1].clone()
+        };
+        let out = apply_edits(
+            HAND_EDITED,
+            &[
+                Edit::UpdateModel {
+                    name: "b",
+                    model: &renamed,
+                },
+                Edit::SetActive("b2"),
+            ],
+        )
+        .unwrap();
+        let cfg = parse(&out).unwrap();
+        assert_eq!(cfg.active().unwrap(), &renamed);
+    }
+
+    #[test]
+    fn remove_model_keeps_the_rest() {
+        let out = apply_edits(HAND_EDITED, &[Edit::RemoveModel("a")]).unwrap();
+        let cfg = parse(&out).unwrap();
+        assert_eq!(cfg.models.len(), 1);
+        assert_eq!(cfg.models[0].name, "b");
+        assert!(out.contains("// my settings") && out.contains("// trailing comment"));
+
+        let out = apply_edits(&out, &[Edit::RemoveModel("b"), Edit::SetActive("")]).unwrap();
+        assert_eq!(parse(&out).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn special_characters_round_trip() {
+        let mut m = full_model("ü \"quoted\" \\ name");
+        m.system_prompt = Some("line 1\nline 2\t\"q\" \\ 👋 // not a comment".into());
+        let out = apply_edits(DEFAULT_TEMPLATE, &[Edit::AddModel(&m)]).unwrap();
+        assert_eq!(parse(&out).unwrap().models[1], m);
+    }
+
+    #[test]
+    fn creates_missing_keys() {
+        for text in ["", "{}", "{ // empty\n}"] {
+            let m = full_model("x");
+            let out = apply_edits(text, &[Edit::AddModel(&m), Edit::SetActive("x")]).unwrap();
+            let cfg = parse(&out).unwrap();
+            assert_eq!(cfg.active(), Some(&m), "{text:?} -> {out}");
+        }
+    }
+
+    #[test]
+    fn edit_errors() {
+        let m = full_model("zzz");
+        let update = Edit::UpdateModel {
+            name: "zzz",
+            model: &m,
+        };
+        assert!(
+            apply_edits(HAND_EDITED, &[update])
+                .unwrap_err()
+                .contains("zzz")
+        );
+        assert!(apply_edits(HAND_EDITED, &[Edit::RemoveModel("zzz")]).is_err());
+        assert!(apply_edits("[]", &[Edit::SetActive("a")]).is_err());
+        assert!(apply_edits(r#"{"models": 1}"#, &[Edit::AddModel(&m)]).is_err());
+    }
+
+    #[test]
+    fn save_writes_file_privately() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.jsonc");
+        fs::write(&path, HAND_EDITED).unwrap();
+
+        let cfg = save_edits(&path, &[Edit::SetActive("b")]).unwrap();
+        assert_eq!(cfg.active().unwrap().name, "b");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(load(&path).unwrap(), cfg);
+        assert_eq!(comment_lines(&text), comment_lines(HAND_EDITED));
+        // No temp files left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn save_rejects_invalid_result_without_writing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.jsonc");
+        fs::write(&path, HAND_EDITED).unwrap();
+
+        let dup = full_model("b");
+        let err = save_edits(&path, &[Edit::AddModel(&dup)]).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid { .. }), "{err}");
+        assert!(save_edits(&path, &[Edit::RemoveModel("nope")]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), HAND_EDITED);
+    }
+
+    #[test]
+    fn save_keeps_manual_changes_made_while_running() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.jsonc");
+        fs::write(&path, HAND_EDITED).unwrap();
+        let _loaded_at_start = load(&path).unwrap();
+
+        // The user edits the file by hand while the app is running ...
+        let manual = HAND_EDITED.replace("http://h2/v1", "http://edited/v1");
+        fs::write(&path, &manual).unwrap();
+        // ... and then switches the model inside the app.
+        let cfg = save_edits(&path, &[Edit::SetActive("b")]).unwrap();
+        assert_eq!(cfg.active().unwrap().base_url, "http://edited/v1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real.jsonc");
+        let link = dir.path().join("config.jsonc");
+        fs::write(&real, HAND_EDITED).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        save_edits(&link, &[Edit::SetActive("b")]).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            parse(&fs::read_to_string(&real).unwrap())
+                .unwrap()
+                .active_model,
+            "b"
+        );
+    }
+
+    #[test]
+    fn save_works_for_plain_json() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"active_model": "", "models": []}"#).unwrap();
+        let m = full_model("x");
+        save_edits(&path, &[Edit::AddModel(&m), Edit::SetActive("x")]).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        // Still strict JSON (no comments / trailing commas added).
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["active_model"], "x");
     }
 }
