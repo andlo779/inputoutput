@@ -15,6 +15,7 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
   - [x] 4b config saving (keep comments)
   - [ ] 4c startup model picker, `/model`, `/models`
   - [x] 4d wizard: `/add-model`, `/edit-model`, `/remove-model`
+  - [x] Tab completion for slash commands and model names (user request)
 - [ ] Milestone 5 — polish, README, CI (Linux + macOS)
 
 **Next step:** Milestone 4c (startup model picker, `/model`, `/models`). Notes:
@@ -37,6 +38,9 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 - With no models configured the app starts and points to `/add-model`. With
   models but no active one it still exits with a hint; 4c replaces that with
   a picker.
+- Tab completion: commands come from `chat::COMMANDS` (add new commands there,
+  with `takes_model: true` for `/model` in 4c); model names are refreshed
+  from the config before every prompt.
 - Testing the editor needs a pseudo-terminal that answers the terminal
   queries reedline sends (`ESC[6n` cursor position, `ESC[c` device attributes).
 
