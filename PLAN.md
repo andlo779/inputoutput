@@ -11,18 +11,20 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 - [x] Milestone 2 — non-streaming OpenAI client + basic REPL (32 tests total)
 - [x] Milestone 3 — token-by-token streaming (44 tests total)
 - [ ] Milestone 4 — model picker, setup wizard, slash commands, multi-line input
+  - [x] 4a line editor (reedline): multi-line keys, paste, history, Ctrl+C clears line
+  - [ ] 4b config saving (keep comments)
+  - [ ] 4c startup model picker, `/model`, `/models`
+  - [ ] 4d wizard: `/add-model`, `/edit-model`, `/remove-model`
 - [ ] Milestone 5 — polish, README, CI (Linux + macOS)
 
-**Next step:** Milestone 4 (model picker, wizard, slash commands, reedline).
-Notes:
+**Next step:** Milestone 4b (config saving that keeps comments). Notes:
+- Editor is used when stdin is a terminal; piped input uses plain line
+  reading (one line per message).
 - Ctrl+C during a reply stops it and keeps the partial reply in the history
-  (dropped if nothing arrived). Ctrl+C at the prompt still quits (exit 130);
-  with reedline in M4 it should clear the input line instead.
-- The REPL reads plain stdin lines; reedline replaces it in M4.
-- Without an active model the app exits with a hint; the picker comes in M4.
-- Config saving (needed for `/model`) is still open; it belongs to M4.
-- The "no API key" note is also shown for local servers that need no key;
-  consider hiding it when neither `api_key` nor `api_key_env` is set.
+  (dropped if nothing arrived). At the editor prompt Ctrl+C clears the line.
+- Without an active model the app exits with a hint; the picker comes in 4c.
+- Testing the editor needs a pseudo-terminal that answers the terminal
+  queries reedline sends (`ESC[6n` cursor position, `ESC[c` device attributes).
 
 ---
 
