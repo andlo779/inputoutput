@@ -16,17 +16,23 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
   - [x] 4c startup model picker, `/model`, `/models` (91 tests total)
   - [x] 4d wizard: `/add-model`, `/edit-model`, `/remove-model`
   - [x] Tab completion for slash commands and model names (user request)
-- [ ] Milestone 5 — polish, README, CI (Linux + macOS)
+- [x] Milestone 5 — polish, README, CI (Linux + macOS)
   - [x] README (install, config, usage, keys, troubleshooting)
   - [x] clippy (`-D warnings`) and fmt clean; `rust-version = "1.95"` (reedline needs it)
   - [x] GitHub Actions CI: fmt, clippy, tests on ubuntu + macos; `cargo check` on 1.95
   - [x] Release workflow: tag `vX.Y.Z` → draft release, binaries for Linux
         x86_64/aarch64 (built on Ubuntu 22.04, glibc 2.35) and macOS
         arm64/x86_64 (cross-built), `.tar.gz` + `.sha256`, then published
-  - [ ] First CI run green on GitHub (needs a push; macOS not tested locally)
-  - [ ] First release `v0.1.0` (tests the release workflow)
+  - [x] First CI run green on GitHub (Linux, macOS, Rust 1.95), 2026-12-14
+  - [x] First release `v0.1.0`, 2026-12-14 (all four binaries; the macOS arm64
+        job was cancelled once while waiting for a runner, a re-run fixed it)
+        Tested: Linux aarch64 binary here, macOS arm64 binary by the user (M5 Pro).
 
-**Next step:** push and check the first CI run (macOS has never been built). Notes:
+**Next step:** none planned. Ideas: Homebrew tap (see below), model-picker shortcut. Notes:
+- The repo is SHA-1. The first GitHub repo was created as SHA-256 (GitHub
+  preview since 2026-12-01) and `actions/checkout` couldn't fetch it, so the
+  history was converted with `git fast-export | git fast-import` and pushed to
+  a new repo with the same name (2026-12-14). Keep new repos on SHA-1.
 - Editor is used when stdin is a terminal; piped input uses plain line
   reading (one line per message).
 - Ctrl+C during a reply stops it and keeps the partial reply in the history
@@ -58,6 +64,10 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 
 ## Ideas for later
 
+- Homebrew tap: repo `andlo779/homebrew-tap` with a formula using the release
+  binaries (`brew install andlo779/tap/inputoutput`, macOS and Linux). Optional:
+  let the release workflow update the formula (needs a token secret set up by
+  the user). homebrew-core only once the project is better known.
 - Keyboard shortcut for the model picker (e.g. Alt+M, maybe F2 for macOS
   terminals without "Option as Meta"); should keep the text typed so far.
   Deferred by the user; `/model` covers it for now.
