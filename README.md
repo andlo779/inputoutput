@@ -6,8 +6,11 @@ token by token. It talks to any server that speaks the OpenAI chat API
 llama.cpp, vLLM, OpenRouter and many more.
 
 ```
-inputoutput · model: local (llama3.1 @ http://localhost:11434/v1)
-Type /help for commands and keys. /exit or Ctrl+D quits.
+╭─ inputoutput 0.2.0 ──────────────────────╮
+│  model   local                           │
+│          llama3.1 · localhost:11434      │
+│  help    /help · Ctrl+D quits            │
+╰──────────────────────────────────────────╯
 
 [local] ❯ Write a haiku about terminals
 Blinking cursor waits,

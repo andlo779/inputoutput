@@ -1,3 +1,4 @@
+mod banner;
 mod chat;
 mod client;
 mod clipboard;
@@ -26,40 +27,48 @@ fn main() -> ExitCode {
 fn run() -> anyhow::Result<()> {
     let home = config::home_dir()?;
     let loaded = config::load_or_create(&home)?;
-    let path = loaded.path.display();
+    let config = &loaded.config;
 
+    let mut notices = Vec::new();
     if loaded.created {
-        println!("Created default config: {path}");
+        notices.push(format!(
+            "Created a default config: {}",
+            loaded.path.display()
+        ));
     }
-
-    match loaded.config.active() {
+    let model = match config.active() {
         Some(model) => {
-            println!(
-                "inputoutput · model: {} ({} @ {})",
-                model.name, model.model, model.base_url
-            );
             if let Some(var) = model.api_key_env.as_deref().filter(|v| !v.is_empty())
                 && model.api_key().is_none()
             {
-                println!(
-                    "Note: environment variable {var} is not set; sending requests without an API key."
-                );
+                notices.push(format!(
+                    "{var} is not set; requests are sent without an API key."
+                ));
             }
+            banner::ModelLine::Active(model)
         }
-        None if loaded.config.models.is_empty() => {
-            println!("inputoutput · no models configured yet. Add one with /add-model.");
-        }
-        None if loaded.config.active_model.is_empty() => {
-            println!("inputoutput · no model selected");
-        }
+        None if config.models.is_empty() => banner::ModelLine::NoModels,
         None => {
-            println!(
-                "inputoutput · the active model \"{}\" is not in the model list",
-                loaded.config.active_model
-            );
+            if !config.active_model.is_empty() {
+                notices.push(format!(
+                    "The active model \"{}\" is not in the model list.",
+                    config.active_model
+                ));
+            }
+            banner::ModelLine::NoneSelected
         }
-    }
-    println!("Type /help for commands and keys. /exit or Ctrl+D quits.\n");
+    };
+    let stdout_terminal = io::stdout().is_terminal();
+    let color = stdout_terminal && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let width = console::Term::stdout()
+        .size_checked()
+        .map(|(_, cols)| usize::from(cols));
+    let banner = banner::Banner {
+        version: env!("CARGO_PKG_VERSION"),
+        model,
+        notices,
+    };
+    println!("{}", banner.render(width, color));
 
     let rt = tokio::runtime::Runtime::new().context("could not start async runtime")?;
     let client = client::Client::new()?;
@@ -70,7 +79,7 @@ fn run() -> anyhow::Result<()> {
         client: &client,
         config: loaded.config.clone(),
         config_path: loaded.path.clone(),
-        interactive: terminal && io::stdout().is_terminal(),
+        interactive: terminal && stdout_terminal,
         interrupts,
         ui: terminal.then(|| Box::new(wizard::TerminalUi::new()) as Box<dyn wizard::Ui>),
     };
