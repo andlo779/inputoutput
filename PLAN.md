@@ -28,7 +28,7 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
         job was cancelled once while waiting for a runner, a re-run fixed it)
         Tested: Linux aarch64 binary here, macOS arm64 binary by the user (M5 Pro).
 
-**Next step:** pick from the Todo list below (suggested: model-ID list in `/add-model`, `/copy`). Notes:
+**Next step:** pick from the Todo list below (suggested: `/copy`). Notes:
 - The repo is SHA-1. The first GitHub repo was created as SHA-256 (GitHub
   preview since 2026-12-01) and `actions/checkout` couldn't fetch it, so the
   history was converted with `git fast-export | git fast-import` and pushed to
@@ -75,9 +75,10 @@ the Homebrew tap once `--version` exists.
 - [ ] `/retry`: send the last message again (after an error or a weak answer).
 
 ### Medium
-- [ ] Model ID from a list in `/add-model` / `/edit-model`: ask the server
+- [x] Model ID from a list in `/add-model` / `/edit-model`: ask the server
       (`GET {base_url}/models`) and offer the IDs; fall back to typing when the
-      server doesn't support it.
+      server doesn't support it. The key is now asked before the model ID
+      (listing may need it); 10 s timeout; Ctrl+C skips the list.
 - [ ] One-shot mode: `inputoutput "question"` and
       `git diff | inputoutput "write a commit message"` print the answer and
       exit (today piped input sends every line as its own message).
