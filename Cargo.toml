@@ -1,0 +1,14 @@
+[package]
+name = "inputoutput"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+dirs = "7.0.0"
+jsonc-parser = { version = "0.34.2", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
