@@ -28,7 +28,7 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
         job was cancelled once while waiting for a runner, a re-run fixed it)
         Tested: Linux aarch64 binary here, macOS arm64 binary by the user (M5 Pro).
 
-**Next step:** pick from the Todo list below (suggested: the startup message). Notes:
+**Next step:** pick from the Todo list below (suggested: release v0.2.0, then `--version`/`--help`). Notes:
 - The repo is SHA-1. The first GitHub repo was created as SHA-256 (GitHub
   preview since 2026-12-01) and `actions/checkout` couldn't fetch it, so the
   history was converted with `git fast-export | git fast-import` and pushed to
@@ -68,9 +68,10 @@ Suggested order: model-ID list and `/copy` first, formatted replies after that,
 the Homebrew tap once `--version` exists.
 
 ### Small
-- [ ] Nicer startup message: the current banner (`inputoutput · model: name
-      (model @ url)` plus the `/help` line) feels unfinished. Agree on a design
-      with the user first (e.g. version, colours, layout), then build it.
+- [x] Nicer startup message: framed box with version, model and help
+      (chosen by the user from three mockups), notices below in yellow;
+      fits narrow terminals, no colour when piped or with `NO_COLOR`
+      (`src/banner.rs`).
 - [ ] `--version` and `--help` command-line options (needed for bug reports and
       the Homebrew formula).
 - [x] `/copy`: put the last reply on the clipboard via OSC 52, so it works over
