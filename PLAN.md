@@ -9,15 +9,20 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
 - [x] Rust toolchain installed by the user (see "Tooling setup (Linux)")
 - [x] Milestone 1 — scaffold + config loading/creation with tests (17 tests, clippy/fmt clean)
 - [x] Milestone 2 — non-streaming OpenAI client + basic REPL (32 tests total)
-- [ ] Milestone 3 — token-by-token streaming
+- [x] Milestone 3 — token-by-token streaming (44 tests total)
 - [ ] Milestone 4 — model picker, setup wizard, slash commands, multi-line input
 - [ ] Milestone 5 — polish, README, CI (Linux + macOS)
 
-**Next step:** Milestone 3 (streaming + Ctrl+C cancel). Notes:
-- M2 REPL reads plain stdin lines; reedline replaces it in M4.
+**Next step:** Milestone 4 (model picker, wizard, slash commands, reedline).
+Notes:
+- Ctrl+C during a reply stops it and keeps the partial reply in the history
+  (dropped if nothing arrived). Ctrl+C at the prompt still quits (exit 130);
+  with reedline in M4 it should clear the input line instead.
+- The REPL reads plain stdin lines; reedline replaces it in M4.
 - Without an active model the app exits with a hint; the picker comes in M4.
 - Config saving (needed for `/model`) is still open; it belongs to M4.
-- Ctrl+C currently kills the process; M3 makes it cancel the reply only.
+- The "no API key" note is also shown for local servers that need no key;
+  consider hiding it when neither `api_key` nor `api_key_env` is set.
 
 ---
 
