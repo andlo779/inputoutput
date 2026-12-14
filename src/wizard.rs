@@ -35,10 +35,18 @@ const DEFAULT_KEY_VAR: &str = "OPENAI_API_KEY";
 /// Ask for all fields of a model entry. `existing` pre-fills the answers
 /// (edit mode); `taken` are the names already used by *other* entries.
 /// Returns `None` if the user cancelled or chose not to save.
+/// Asks the server which model IDs it offers, for the model being set up
+/// (base URL and key settings are filled in). `Err` = no list, with a reason.
+pub type ListModels<'a> = dyn FnMut(&ModelConfig) -> Result<Vec<String>, String> + 'a;
+
+/// Last entry of the model list: type the ID by hand instead.
+const TYPE_MODEL_ID: &str = "Type a model ID…";
+
 pub fn ask_model(
     ui: &mut dyn Ui,
     existing: Option<&ModelConfig>,
     taken: &[&str],
+    list_models: &mut ListModels,
 ) -> Answer<ModelConfig> {
     let editing = existing.is_some();
     let mut m = existing.cloned().unwrap_or_else(|| ModelConfig {
@@ -78,21 +86,13 @@ pub fn ask_model(
     };
     m.base_url = url;
 
-    // Model ID
-    let Some(model) = ask_valid(ui, "Model ID (as the server expects it)", &m.model, |v| {
-        if v.is_empty() {
-            Err("the model ID must not be empty".into())
-        } else {
-            Ok(())
-        }
-    })?
-    else {
-        return Ok(None);
-    };
-    m.model = model;
-
-    // API key
+    // API key (before the model ID: listing models may need it)
     if !ask_api_key(ui, &mut m, editing)? {
+        return Ok(None);
+    }
+
+    // Model ID
+    if !ask_model_id(ui, &mut m, list_models)? {
         return Ok(None);
     }
 
@@ -122,6 +122,50 @@ pub fn ask_model(
         Some(true) => Ok(Some(m)),
         _ => Ok(None),
     }
+}
+
+/// Pick the model ID from the server's list, or type it. `false` = cancelled.
+fn ask_model_id(
+    ui: &mut dyn Ui,
+    m: &mut ModelConfig,
+    list_models: &mut ListModels,
+) -> io::Result<bool> {
+    ui.note("Asking the server for its models…");
+    match list_models(m) {
+        Ok(ids) if !ids.is_empty() => {
+            let mut items = ids.clone();
+            items.push(TYPE_MODEL_ID.into());
+            // A current ID the server doesn't list is offered for typing.
+            let default = match ids.iter().position(|id| *id == m.model) {
+                Some(i) => i,
+                None if !m.model.is_empty() => ids.len(),
+                None => 0,
+            };
+            let Some(i) = ui.select("Model ID", &items, default)? else {
+                return Ok(false);
+            };
+            if let Some(id) = ids.get(i) {
+                m.model = id.clone();
+                return Ok(true);
+            }
+        }
+        Ok(_) => ui.note("The server lists no models; type the ID."),
+        Err(reason) => ui.note(&format!(
+            "Could not get the model list ({reason}); type the ID."
+        )),
+    }
+    let Some(model) = ask_valid(ui, "Model ID (as the server expects it)", &m.model, |v| {
+        if v.is_empty() {
+            Err("the model ID must not be empty".into())
+        } else {
+            Ok(())
+        }
+    })?
+    else {
+        return Ok(false);
+    };
+    m.model = model;
+    Ok(true)
 }
 
 /// Ask until `check` accepts the (trimmed) answer.
@@ -478,6 +522,10 @@ mod tests {
     use super::testing::{A, ScriptedUi};
     use super::*;
 
+    fn no_list(_: &ModelConfig) -> Result<Vec<String>, String> {
+        Err("not supported".into())
+    }
+
     fn existing() -> ModelConfig {
         ModelConfig {
             name: "old".into(),
@@ -495,13 +543,15 @@ mod tests {
         let mut ui = ScriptedUi::new([
             A::Text("local"),
             A::Text("http://localhost:11434/v1"),
-            A::Text("llama3.1"),
             A::Pick(2), // no API key
+            A::Text("llama3.1"),
             A::Text(""),
             A::Text(""),
             A::Yes,
         ]);
-        let m = ask_model(&mut ui, None, &["other"]).unwrap().unwrap();
+        let m = ask_model(&mut ui, None, &["other"], &mut no_list)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             m,
             ModelConfig {
@@ -529,17 +579,19 @@ mod tests {
             A::Text("  new  "),
             A::Text("localhost:11434"), // no scheme
             A::Text("http://localhost:11434/v1"),
-            A::Text(""),
-            A::Text("m"),
             A::Pick(0), // env var
             A::Text("1BAD"),
             A::Text("MY_KEY"),
+            A::Text(""),
+            A::Text("m"),
             A::Text("3"),
             A::Text("0,7"),
             A::Text("  Be brief.  "),
             A::Yes,
         ]);
-        let m = ask_model(&mut ui, None, &["other"]).unwrap().unwrap();
+        let m = ask_model(&mut ui, None, &["other"], &mut no_list)
+            .unwrap()
+            .unwrap();
         assert_eq!(m.name, "new");
         assert_eq!(m.api_key_env.as_deref(), Some("MY_KEY"));
         assert_eq!(m.temperature, Some(0.7));
@@ -559,15 +611,17 @@ mod tests {
         let mut ui = ScriptedUi::new([
             A::Text("cloud"),
             A::Text("https://api.example.com/v1"),
-            A::Text("gpt"),
             A::Pick(1), // store in config
             A::Text(""),
             A::Text("sk-very-secret"),
+            A::Text("gpt"),
             A::Text(""),
             A::Text(""),
             A::Yes,
         ]);
-        let m = ask_model(&mut ui, None, &[]).unwrap().unwrap();
+        let m = ask_model(&mut ui, None, &[], &mut no_list)
+            .unwrap()
+            .unwrap();
         assert_eq!(m.api_key.as_deref(), Some("sk-very-secret"));
         assert_eq!(m.api_key_env, None);
         assert!(
@@ -587,13 +641,13 @@ mod tests {
         let mut ui = ScriptedUi::new([
             A::Text("old"),
             A::Text("http://h/v1"),
-            A::Text("m2"),
             A::Pick(0), // keep current key
+            A::Text("m2"),
             A::Text("0.5"),
             A::Text("Be kind."),
             A::Yes,
         ]);
-        let m = ask_model(&mut ui, Some(&existing()), &["x"])
+        let m = ask_model(&mut ui, Some(&existing()), &["x"], &mut no_list)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -626,13 +680,15 @@ mod tests {
         let mut ui = ScriptedUi::new([
             A::Text("old"),
             A::Text("http://h/v1"),
-            A::Text("m"),
             A::Pick(3), // no key
+            A::Text("m"),
             A::Text(""),
             A::Text(""),
             A::Yes,
         ]);
-        let m = ask_model(&mut ui, Some(&existing()), &[]).unwrap().unwrap();
+        let m = ask_model(&mut ui, Some(&existing()), &[], &mut no_list)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (m.api_key, m.temperature, m.system_prompt),
             (None, None, None)
@@ -646,13 +702,15 @@ mod tests {
         let mut ui = ScriptedUi::new([
             A::Text("old"),
             A::Text("http://h/v1"),
-            A::Text("m"),
             A::Pick(0),
+            A::Text("m"),
             A::Text("0.5"),
             A::Pick(0), // keep multi-line prompt
             A::Yes,
         ]);
-        let m = ask_model(&mut ui, Some(&old), &[]).unwrap().unwrap();
+        let m = ask_model(&mut ui, Some(&old), &[], &mut no_list)
+            .unwrap()
+            .unwrap();
         assert_eq!(m.system_prompt.as_deref(), Some("line 1\nline 2"));
     }
 
@@ -661,31 +719,147 @@ mod tests {
         for script in [
             vec![A::Cancel],
             vec![A::Text("a"), A::Cancel],
+            vec![A::Text("a"), A::Text("http://h/v1"), A::Cancel],
             vec![
                 A::Text("a"),
                 A::Text("http://h/v1"),
-                A::Text("m"),
-                A::Cancel,
-            ],
-            vec![
-                A::Text("a"),
-                A::Text("http://h/v1"),
-                A::Text("m"),
                 A::Pick(1),
                 A::Cancel, // secret
             ],
             vec![
                 A::Text("a"),
                 A::Text("http://h/v1"),
-                A::Text("m"),
                 A::Pick(2),
+                A::Cancel, // model ID
+            ],
+            vec![
+                A::Text("a"),
+                A::Text("http://h/v1"),
+                A::Pick(2),
+                A::Text("m"),
                 A::Text(""),
                 A::Text(""),
                 A::No, // don't save
             ],
         ] {
             let mut ui = ScriptedUi::new(script.clone());
-            assert_eq!(ask_model(&mut ui, None, &[]).unwrap(), None, "{script:?}");
+            assert_eq!(
+                ask_model(&mut ui, None, &[], &mut no_list).unwrap(),
+                None,
+                "{script:?}"
+            );
+        }
+    }
+
+    fn ids(list: &[&str]) -> impl FnMut(&ModelConfig) -> Result<Vec<String>, String> {
+        let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        move |_| Ok(list.clone())
+    }
+
+    #[test]
+    fn picks_model_id_from_the_server_list() {
+        let mut seen = Vec::new();
+        let mut list = |m: &ModelConfig| {
+            seen.push((m.base_url.clone(), m.api_key_env.clone()));
+            Ok(vec!["gemma3".to_string(), "llama3.1".to_string()])
+        };
+        let mut ui = ScriptedUi::new([
+            A::Text("local"),
+            A::Text("http://h/v1"),
+            A::Pick(0), // env var
+            A::Text("MY_KEY"),
+            A::Pick(1), // llama3.1
+            A::Text(""),
+            A::Text(""),
+            A::Yes,
+        ]);
+        let m = ask_model(&mut ui, None, &[], &mut list).unwrap().unwrap();
+        assert_eq!(m.model, "llama3.1");
+        // The lister sees the URL and key settings given so far.
+        assert_eq!(
+            seen,
+            [("http://h/v1".to_string(), Some("MY_KEY".to_string()))]
+        );
+        assert!(
+            ui.log
+                .iter()
+                .any(|l| l
+                    == r#"select Model ID ["gemma3", "llama3.1", "Type a model ID…"] default=0"#),
+            "{:#?}",
+            ui.log
+        );
+    }
+
+    #[test]
+    fn can_type_an_id_the_server_does_not_list() {
+        let mut ui = ScriptedUi::new([
+            A::Text("old"),
+            A::Text("http://h/v1"),
+            A::Pick(0), // keep key
+            A::Pick(2), // "Type a model ID…" (pre-selected: "m" isn't listed)
+            A::Text("m-custom"),
+            A::Text("0.5"),
+            A::Text("Be kind."),
+            A::Yes,
+        ]);
+        let m = ask_model(&mut ui, Some(&existing()), &[], &mut ids(&["a", "b"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.model, "m-custom");
+        assert!(
+            ui.log.iter().any(|l| l.ends_with("default=2")),
+            "{:#?}",
+            ui.log
+        );
+        assert!(
+            ui.log
+                .iter()
+                .any(|l| l == "text Model ID (as the server expects it) [m]")
+        );
+    }
+
+    #[test]
+    fn current_id_is_preselected_and_list_can_be_cancelled() {
+        let mut ui = ScriptedUi::new([
+            A::Text("old"),
+            A::Text("http://h/v1"),
+            A::Pick(0),
+            A::Cancel, // the model list
+        ]);
+        let answer = ask_model(&mut ui, Some(&existing()), &[], &mut ids(&["a", "m"])).unwrap();
+        assert_eq!(answer, None);
+        assert!(
+            ui.log.iter().any(|l| l.ends_with("default=1")),
+            "{:#?}",
+            ui.log
+        );
+    }
+
+    #[test]
+    fn explains_why_there_is_no_list() {
+        for (list, note) in [
+            (vec![], "note The server lists no models; type the ID."),
+            (
+                vec!["unused"],
+                "note Could not get the model list (not supported); type the ID.",
+            ),
+        ] {
+            let mut ui = ScriptedUi::new([
+                A::Text("a"),
+                A::Text("http://h/v1"),
+                A::Pick(2),
+                A::Text("m"),
+                A::Text(""),
+                A::Text(""),
+                A::Yes,
+            ]);
+            let m = if list.is_empty() {
+                ask_model(&mut ui, None, &[], &mut ids(&[]))
+            } else {
+                ask_model(&mut ui, None, &[], &mut no_list)
+            };
+            assert_eq!(m.unwrap().unwrap().model, "m");
+            assert!(ui.log.iter().any(|l| l == note), "{:#?}", ui.log);
         }
     }
 

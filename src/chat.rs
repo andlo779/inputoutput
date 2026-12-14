@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use crate::client::{Client, ClientError, Message, Role};
 use crate::config::{self, Config, Edit, ModelConfig};
 use crate::input::{Input, InputSource};
-use crate::wizard::{self, Ui};
+use crate::wizard::{self, ListModels, Ui};
 
 /// Conversation history for the current session only.
 #[derive(Debug, Default)]
@@ -439,20 +439,19 @@ impl Repl<'_> {
     /// The step returns the edits to save and a message to show. Without a
     /// terminal a step still runs, but fails as soon as it needs to ask
     /// something (so `/model <name>` works in scripts).
-    fn wizard(
-        &mut self,
-        out: &mut impl Write,
-        step: fn(&Config, &mut dyn Ui, Option<String>) -> io::Result<WizardResult>,
-        arg: Option<String>,
-    ) -> io::Result<()> {
+    fn wizard(&mut self, out: &mut impl Write, step: Step, arg: Option<String>) -> io::Result<()> {
         let result = match self.ui.as_mut() {
             Some(ui) => {
                 self.interrupts.capture();
-                let result = step(&self.config, ui.as_mut(), arg);
+                let (rt, client, interrupts) = (self.rt, self.client, &mut self.interrupts);
+                let mut list = |m: &ModelConfig| list_models(rt, client, interrupts, m);
+                let result = step(&self.config, ui.as_mut(), arg, &mut list);
                 self.interrupts.release();
                 result
             }
-            None => step(&self.config, &mut NoTerminal, arg),
+            None => step(&self.config, &mut NoTerminal, arg, &mut |_| {
+                Err("no terminal".into())
+            }),
         };
         let result = match result {
             Err(e) if e.get_ref().is_some_and(|e| e.is::<NeedsTerminal>()) => {
@@ -481,6 +480,7 @@ impl Repl<'_> {
         config: &Config,
         ui: &mut dyn Ui,
         arg: Option<String>,
+        _: &mut ListModels,
     ) -> io::Result<WizardResult> {
         let Some(picked) = pick(config, ui, arg, "Which model do you want to use?")? else {
             return Ok(WizardResult::Cancelled);
@@ -504,9 +504,14 @@ impl Repl<'_> {
         })
     }
 
-    fn add_model(config: &Config, ui: &mut dyn Ui, _: Option<String>) -> io::Result<WizardResult> {
+    fn add_model(
+        config: &Config,
+        ui: &mut dyn Ui,
+        _: Option<String>,
+        list: &mut ListModels,
+    ) -> io::Result<WizardResult> {
         let taken: Vec<&str> = config.models.iter().map(|m| m.name.as_str()).collect();
-        let Some(model) = wizard::ask_model(ui, None, &taken)? else {
+        let Some(model) = wizard::ask_model(ui, None, &taken, list)? else {
             return Ok(WizardResult::Cancelled);
         };
         let switch = match config.active() {
@@ -529,6 +534,7 @@ impl Repl<'_> {
         config: &Config,
         ui: &mut dyn Ui,
         arg: Option<String>,
+        list: &mut ListModels,
     ) -> io::Result<WizardResult> {
         let Some(old) = pick(config, ui, arg, "Which model do you want to change?")? else {
             return Ok(WizardResult::Cancelled);
@@ -543,7 +549,7 @@ impl Repl<'_> {
             .map(|m| m.name.as_str())
             .filter(|n| *n != old.name)
             .collect();
-        let Some(new) = wizard::ask_model(ui, Some(old), &taken)? else {
+        let Some(new) = wizard::ask_model(ui, Some(old), &taken, list)? else {
             return Ok(WizardResult::Cancelled);
         };
         let mut edits = vec![OwnedEdit::Update {
@@ -563,6 +569,7 @@ impl Repl<'_> {
         config: &Config,
         ui: &mut dyn Ui,
         arg: Option<String>,
+        _: &mut ListModels,
     ) -> io::Result<WizardResult> {
         let Some(picked) = pick(config, ui, arg, "Which model do you want to remove?")? else {
             return Ok(WizardResult::Cancelled);
@@ -601,6 +608,29 @@ impl Repl<'_> {
         }
         Ok(WizardResult::Save { edits, done })
     }
+}
+
+/// A wizard step: gets the config, the prompts, the command's argument and
+/// a way to ask the server for its models; returns what to save.
+type Step = fn(&Config, &mut dyn Ui, Option<String>, &mut ListModels) -> io::Result<WizardResult>;
+
+/// Ask the server of `m` for its model IDs. Ctrl+C skips the list.
+fn list_models(
+    rt: &Runtime,
+    client: &Client,
+    interrupts: &mut Interrupts,
+    m: &ModelConfig,
+) -> Result<Vec<String>, String> {
+    let key = m.api_key();
+    interrupts.rx.borrow_and_update();
+    rt.block_on(async {
+        tokio::select! {
+            result = client.list_models(&m.base_url, key.as_deref()) => {
+                result.map_err(|e| e.to_string())
+            }
+            () = interrupts.next() => Err("stopped".into()),
+        }
+    })
 }
 
 /// Marker error: a step needed to ask something without a terminal.
@@ -1060,8 +1090,8 @@ mod tests {
             vec![
                 A::Text("local"),
                 A::Text(url),
-                A::Text("llama"),
                 A::Pick(2), // no key
+                A::Text("llama"),
                 A::Text(""),
                 A::Text(""),
                 A::Yes, // save
@@ -1084,8 +1114,8 @@ mod tests {
             vec![
                 A::Text("c"),
                 A::Text("http://127.0.0.1:9/v1"),
-                A::Text("mc"),
                 A::Pick(2),
+                A::Text("mc"),
                 A::Text(""),
                 A::Text(""),
                 A::Yes, // save
@@ -1107,8 +1137,8 @@ mod tests {
             vec![
                 A::Text("a2"),
                 A::Text("http://127.0.0.1:9/v1"),
-                A::Text("ma"),
                 A::Pick(0), // keep key (none)
+                A::Text("ma"),
                 A::Text(""),
                 A::Text(""),
                 A::Yes,
@@ -1130,8 +1160,8 @@ mod tests {
                 A::Text("b"), // taken by the other model
                 A::Text("a"), // own name is fine
                 A::Text("http://127.0.0.1:9/v1"),
-                A::Text("ma-new"),
                 A::Pick(0),
+                A::Text("ma-new"),
                 A::Text(""),
                 A::Text(""),
                 A::Yes,
@@ -1338,5 +1368,63 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("Now using \"a\""), "{out}");
+    }
+
+    #[test]
+    fn add_model_picks_the_id_from_the_server() {
+        let fx = Fixture::new("{}");
+        let server = fx.rt.block_on(async {
+            let server = echo_server().await;
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path("/models"))
+                .and(wiremock::matchers::header(
+                    "authorization",
+                    "Bearer sk-local",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{"id": "qwen3"}, {"id": "llama3.1"}]
+                })))
+                .mount(&server)
+                .await;
+            server
+        });
+        let url: &'static str = Box::leak(server.uri().into_boxed_str());
+        let out = fx.run(
+            "/add-model\nhi\n",
+            vec![
+                A::Text("local"),
+                A::Text(url),
+                A::Pick(1), // store the key in the config
+                A::Text("sk-local"),
+                A::Pick(1), // qwen3 (the list is sorted)
+                A::Text(""),
+                A::Text(""),
+                A::Yes,
+            ],
+        );
+        assert!(out.contains("[local] ❯ reply 1"), "{out}");
+        assert_eq!(fx.config().active().unwrap().model, "qwen3");
+    }
+
+    #[test]
+    fn ctrl_c_skips_a_slow_model_list() {
+        let rt = Runtime::new().unwrap();
+        let client = Client::new().unwrap();
+        let url = rt.block_on(streaming_server(vec![(
+            Duration::from_secs(30),
+            "HTTP/1.1 200 OK\r\n\r\n".into(),
+        )]));
+        let (tx, mut interrupts) = Interrupts::manual();
+        // Pressed before the request: must not count.
+        tx.send_modify(|n| *n += 1);
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            tx.send_modify(|n| *n += 1);
+        });
+        let result = list_models(&rt, &client, &mut interrupts, &model(&url));
+        assert_eq!(result, Err("stopped".to_string()));
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

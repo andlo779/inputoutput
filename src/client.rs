@@ -12,6 +12,8 @@ use crate::sse::SseParser;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Max time without receiving data from the server.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Listing models is optional, so the wizard shouldn't wait long for it.
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("inputoutput/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +151,7 @@ fn parse_stream_event(data: &str) -> Result<Option<String>, ClientError> {
 pub struct Client {
     http: reqwest::Client,
     read_timeout: Duration,
+    list_timeout: Duration,
 }
 
 impl Client {
@@ -166,7 +169,43 @@ impl Client {
         Ok(Self {
             http,
             read_timeout: read,
+            list_timeout: LIST_TIMEOUT.min(read),
         })
+    }
+
+    /// The model IDs the server offers (`GET {base_url}/models`), sorted.
+    /// Gives up after [`LIST_TIMEOUT`] (or the read timeout, if shorter),
+    /// since this is only a convenience.
+    pub async fn list_models(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> Result<Vec<String>, ClientError> {
+        let url = api_url(base_url, "models")?;
+        let mut request = self.http.get(url.clone()).timeout(self.list_timeout);
+        if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+            request = request.bearer_auth(key);
+        }
+        let map_err = |e: reqwest::Error| {
+            if e.is_timeout() {
+                ClientError::Timeout(self.list_timeout)
+            } else {
+                self.map_send_error(e, &url)
+            }
+        };
+        let response = request.send().await.map_err(map_err)?;
+        let status = response.status();
+        let text = response.text().await.map_err(map_err)?;
+        if status == StatusCode::NOT_FOUND {
+            return Err(ClientError::Api {
+                status: 404,
+                message: "this server doesn't offer a model list".into(),
+            });
+        }
+        if !status.is_success() {
+            return Err(status_error(status, &text, &url, ""));
+        }
+        parse_model_list(&text)
     }
 
     /// Send the conversation with `"stream": true` and call `on_delta` for
@@ -280,6 +319,11 @@ impl Client {
 
 /// `{base_url}/chat/completions`, tolerating a trailing slash.
 pub fn endpoint(base_url: &str) -> Result<Url, ClientError> {
+    api_url(base_url, "chat/completions")
+}
+
+/// `{base_url}/{path}` after checking that the base URL itself is usable.
+fn api_url(base_url: &str, path: &str) -> Result<Url, ClientError> {
     let base = base_url.trim().trim_end_matches('/');
     let invalid = |reason: String| ClientError::InvalidUrl {
         url: base_url.to_string(),
@@ -294,7 +338,31 @@ pub fn endpoint(base_url: &str) -> Result<Url, ClientError> {
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(invalid("missing host".into()));
     }
-    Url::parse(&format!("{base}/chat/completions")).map_err(|e| invalid(e.to_string()))
+    Url::parse(&format!("{base}/{path}")).map_err(|e| invalid(e.to_string()))
+}
+
+/// Model IDs from an OpenAI-style list: `{"data": [{"id": ".."}, ..]}`.
+fn parse_model_list(text: &str) -> Result<Vec<String>, ClientError> {
+    #[derive(Deserialize)]
+    struct List {
+        data: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+    }
+    let list: List = serde_json::from_str(text).map_err(|_| {
+        ClientError::InvalidResponse(format!("not a model list: {}", truncate(text)))
+    })?;
+    let mut ids: Vec<String> = list
+        .data
+        .into_iter()
+        .map(|e| e.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 fn status_error(status: StatusCode, body: &str, url: &Url, model: &str) -> ClientError {
@@ -702,5 +770,92 @@ mod tests {
         let t = truncate(&long);
         assert_eq!(t.chars().count(), 201);
         assert!(t.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn lists_models_sorted_with_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer sk-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list",
+                "data": [
+                    {"id": "llama3.1", "object": "model", "owned_by": "library"},
+                    {"id": "gemma3"},
+                    {"id": " "},
+                    {"id": "gemma3"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let ids = Client::new()
+            .unwrap()
+            .list_models(&format!("{}/v1/", server.uri()), Some("sk-test"))
+            .await
+            .unwrap();
+        assert_eq!(ids, ["gemma3", "llama3.1"]);
+    }
+
+    #[tokio::test]
+    async fn list_models_errors_are_readable() {
+        let server = MockServer::start().await;
+        Mock::given(path("/auth/models"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"error": {"message": "Invalid API key"}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/odd/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": []})))
+            .mount(&server)
+            .await;
+        let client = Client::new().unwrap();
+
+        let err = client
+            .list_models(&format!("{}/auth", server.uri()), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Unauthorized(ref m) if m == "Invalid API key"),
+            "{err}"
+        );
+        // Unmatched paths get wiremock's 404.
+        let err = client
+            .list_models(&format!("{}/none", server.uri()), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("doesn't offer a model list"),
+            "{err}"
+        );
+        let err = client
+            .list_models(&format!("{}/odd", server.uri()), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::InvalidResponse(_)), "{err}");
+        let err = client
+            .list_models("localhost:11434", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::InvalidUrl { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn list_models_times_out() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": []}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+        let client =
+            Client::with_timeouts(Duration::from_secs(1), Duration::from_millis(200)).unwrap();
+        let err = client.list_models(&server.uri(), None).await.unwrap_err();
+        assert!(matches!(err, ClientError::Timeout(_)), "{err}");
     }
 }

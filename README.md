@@ -90,7 +90,9 @@ On the first start the app creates a config file with one example model
 - **Using OpenAI:** set your key in the environment, `export OPENAI_API_KEY=sk-...`,
   and start chatting.
 - **Using something else** (for example a local Ollama): type `/add-model`
-  and answer the questions. Then remove the example with `/remove-model`.
+  and answer the questions. Most servers list their models
+  (`GET {base_url}/models`), so you can pick the model ID from a list; if the
+  server doesn't, you type it. Then remove the example with `/remove-model`.
 
 ## Config file
 
@@ -153,7 +155,7 @@ the part that arrived stays in the conversation.
 |---|---|
 | `/model [name]` | Switch the model. Without a name you get a list. The conversation continues. |
 | `/models` | List the models; `*` marks the active one. |
-| `/add-model` | Add a model (asks for name, URL, model ID, key, ...). |
+| `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
 | `/edit-model [name]` | Change a model. |
 | `/remove-model [name]` | Remove a model. |
 | `/clear` | Start a new conversation. |
