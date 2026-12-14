@@ -1,0 +1,199 @@
+# inputoutput — Project Plan
+
+A terminal AI chat client written in Rust. You type natural text, it goes to a
+configured OpenAI-compatible model, and the reply streams back into the terminal.
+
+## Status
+
+- [x] Requirements gathered and design decisions made (see below)
+- [x] Rust toolchain installed by the user (see "Tooling setup (Linux)")
+- [x] Milestone 1 — scaffold + config loading/creation with tests (17 tests, clippy/fmt clean)
+- [ ] Milestone 2 — non-streaming OpenAI client + basic REPL
+- [ ] Milestone 3 — token-by-token streaming
+- [ ] Milestone 4 — model picker, setup wizard, slash commands, multi-line input
+- [ ] Milestone 5 — polish, README, CI (Linux + macOS)
+
+**Next step:** Milestone 2. Note: `serde_json` was removed in M1 because it was
+unused; add it back for the API client. Config saving (needed for `/model`)
+is not implemented yet; it belongs to M4.
+
+---
+
+## Acceptance criteria (from the task)
+
+- Language: Rust
+- Runs in Linux and macOS terminals
+- Connection to the AI model follows the OpenAI API standard
+  (`POST {base_url}/chat/completions`)
+- Connection is configurable either inside the app or by editing a config file
+  (`config.json` or `config.jsonc`)
+- Config location:
+  - `$HOME/.config/inputoutput/config.jsonc` if `$HOME/.config/` exists
+  - otherwise `$HOME/.inputoutput/config.jsonc`
+- The config file is generated on startup if it doesn't exist
+
+## Design decisions (agreed)
+
+| # | Topic | Decision |
+|---|-------|----------|
+| 1 | Models | Config holds **multiple models**; only **one is active** at a time. The user must **actively choose** the model. The **current model is always shown**. |
+| 2 | UI | Line-based **REPL** (no full-screen TUI) |
+| 3 | Output | **Token-by-token streaming** (SSE) |
+| 4 | History | **Session only** (in memory, not saved to disk) |
+| 5 | Input | **Multi-line input** with Shift+Enter and similar keys |
+
+### Model selection behaviour
+- **Startup:** a banner shows the active model. If `active_model` is empty or
+  doesn't match a configured model, the user must pick one from a list before
+  chatting.
+- **Prompt:** always shows the current model, e.g. `[gpt-4o-mini] ❯`
+- **Commands:**
+  - `/model` opens a picker to switch. The choice is saved to the config and the
+    session history is kept.
+  - `/models` lists all configured models.
+  - `/add-model`, `/edit-model`, `/remove-model` run the interactive wizard.
+  - Other commands: `/clear` (reset conversation), `/help`, `/exit`
+- **Ctrl+C:** stops the current reply without exiting. Ctrl+D or `/exit` quits.
+
+### Multi-line input
+In most terminals Shift+Enter sends the same byte as Enter, so no app can tell
+them apart. The plan:
+- **Terminals with the extended keyboard protocol** (kitty, WezTerm, Ghostty,
+  foot, Alacritty, iTerm2 with "CSI u" enabled): Shift+Enter inserts a newline
+  and Enter sends.
+- **Every terminal:** Alt+Enter or Ctrl+J also insert a newline, and so does
+  ending a line with `\`.
+- **Pasted text** (bracketed paste) arrives as one block and is never sent
+  halfway through.
+- Arrow keys move between lines. Up/Down at the edges recall earlier inputs from
+  this session.
+
+## Config file
+
+- Path resolution as in the acceptance criteria. If the folder already contains
+  a `config.json`, it is read too (`config.jsonc` wins if both exist).
+- Parsed as JSONC, so comments and trailing commas are allowed.
+- On first start: create the directory and write a commented default template.
+- The file is written with `0600` permissions because it can hold API keys.
+- An API key can come from the file (`api_key`) or from an environment variable
+  (`api_key_env`).
+
+### Schema (default template)
+```jsonc
+{
+  // Name of the model entry currently in use (must match a "name" below)
+  "active_model": "gpt-4o-mini",
+  "models": [
+    {
+      "name": "gpt-4o-mini",                 // your label, shown in the UI
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini",                // model ID sent to the API
+      "api_key_env": "OPENAI_API_KEY",       // or "api_key": "sk-..."
+      "temperature": 0.7,
+      "system_prompt": "You are a helpful assistant."
+    }
+    // Example: a local Ollama server
+    // ,{
+    //   "name": "local-llama",
+    //   "base_url": "http://localhost:11434/v1",
+    //   "model": "llama3.1",
+    //   "api_key": ""
+    // }
+  ]
+}
+```
+Open point: these defaults are a proposal. Change them if you prefer others.
+
+## Tech stack
+
+| Concern | Crate | Why |
+|---|---|---|
+| Async runtime | `tokio` | Standard for async HTTP |
+| HTTP | `reqwest` (features: `rustls-tls`, `json`, `stream`) | No OpenSSL needed, so Linux and macOS build the same way |
+| SSE parsing | `eventsource-stream` (or a small hand-written parser) | Streaming replies |
+| JSON / JSONC | `serde`, `serde_json`, `json_comments` / `jsonc-parser` | Reads `config.jsonc` |
+| Home dir | `dirs` | Works on Linux and macOS |
+| Line editor | `reedline` | Multi-line input, custom keybindings, keyboard enhancement protocol |
+| Pickers / wizard | `dialoguer` | Model selection and setup prompts |
+| Terminal colors | `crossterm` / `owo-colors` | |
+| Errors | `anyhow`, `thiserror` | |
+| Tests | `tempfile`, `wiremock` | Temporary HOME and a mock OpenAI server |
+
+## Module layout
+```
+src/
+  main.rs     – startup: resolve/load/create config, select model, run REPL
+  config.rs   – path resolution, JSONC load/save, defaults, validation, 0600 perms
+  client.rs   – OpenAI-compatible /chat/completions client (streaming + non-streaming)
+  chat.rs     – REPL loop, session history, slash commands, Ctrl+C handling
+  input.rs    – reedline setup: keybindings, multi-line, prompt with model name
+  setup.rs    – interactive wizard: pick/add/edit/remove models
+```
+
+## Milestones
+
+1. **Scaffold + config**: `cargo init`, config path resolution, JSONC parsing,
+   default file generation, `0600` permissions. Unit tests with a temporary `HOME`.
+2. **Client + basic REPL**: non-streaming chat completion, session history,
+   readable errors (401, timeout, bad URL, unknown model).
+3. **Streaming**: SSE token-by-token output, Ctrl+C cancels the current reply.
+   Mock-server tests for both modes.
+4. **Models + input**: startup model picker, model shown in the prompt, slash
+   commands, wizard, multi-line input with reedline keybindings.
+5. **Polish**: README (install, config, usage, keybindings), `cargo clippy` and
+   `cargo fmt` clean, GitHub Actions CI on `ubuntu-latest` and `macos-latest`.
+
+## Testing and privacy
+
+- Tests run against a local mock server only.
+- The developer assistant must not read or use the user's real config or API
+  keys (org rule: no personal or company data sent to the LLM).
+
+---
+
+## Tooling setup (Linux)
+
+### 1. Install a C compiler and linker
+| Distro | Command |
+|---|---|
+| Debian / Ubuntu / Mint | `sudo apt update && sudo apt install -y build-essential curl` |
+| Fedora / RHEL / Rocky | `sudo dnf install -y gcc curl` |
+| Arch / Manjaro | `sudo pacman -S --needed base-devel curl` |
+| openSUSE | `sudo zypper install -y gcc curl` |
+
+### 2. Install Rust with rustup (as your normal user, not with sudo)
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default
+```
+This installs `rustc`, `cargo`, `rustfmt` and `clippy`.
+
+### 3. Load Rust into your shell (zsh)
+```sh
+echo 'source "$HOME/.cargo/env"' >> ~/.zshrc
+source ~/.zshrc
+```
+For bash, use `~/.bashrc` instead.
+
+### 4. Check the install
+```sh
+rustc --version      # 1.80 or newer
+cargo --version
+cargo clippy --version
+cargo fmt --version
+cc --version
+```
+
+### 5. Check network access to crates.io
+```sh
+curl -sI https://index.crates.io/config.json | head -1   # should contain 200
+```
+Hosts that must be reachable: `crates.io`, `index.crates.io`, `static.crates.io`.
+
+**Not needed:** OpenSSL dev packages and `pkg-config` (the app uses rustls).
+
+## Tooling setup (macOS)
+```sh
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default
+source "$HOME/.cargo/env"
+```
