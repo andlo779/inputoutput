@@ -92,7 +92,11 @@ the Homebrew tap once `--version` exists.
       exit. Plus `-m/--model NAME` for this run (chat too). Exit codes 0/1/2/130;
       `| head` ends quietly. Piped input without a question still chats line
       by line.
-- [ ] `/file path`: add a file's contents to the next message.
+- [x] Files with `@path` in a message (instead of a `/file` command, as the
+      user preferred): contents added below the text in a fenced block,
+      quotes for spaces, `~/`, trailing punctuation ignored, Tab completes
+      paths, text files up to 1 MB; a bad mention sends nothing. Also in
+      one-shot mode (`src/attach.rs`).
 - [ ] Keyboard shortcut for the model picker (e.g. Alt+M, maybe F2 for macOS
       terminals without "Option as Meta"); keeps the text typed so far.
       Deferred by the user once; `/model` covers it for now.
