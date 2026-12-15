@@ -10,14 +10,14 @@ mod sse;
 mod test_support;
 mod wizard;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
 
 use anyhow::Context;
 
 fn main() -> ExitCode {
-    match cli::parse(std::env::args_os().skip(1)) {
-        Ok(cli::Action::Chat) => {}
+    let (question, model) = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(cli::Action::Run { question, model }) => (question, model),
         Ok(cli::Action::Version) => {
             println!("{}", cli::version());
             return ExitCode::SUCCESS;
@@ -30,13 +30,10 @@ fn main() -> ExitCode {
             println!("{}", cli::help(path.as_deref()));
             return ExitCode::SUCCESS;
         }
-        Err(problem) => {
-            eprintln!("{}", cli::usage_error(&problem));
-            return ExitCode::from(cli::USAGE_ERROR);
-        }
-    }
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => return usage_error(&problem),
+    };
+    match run(question, model) {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
@@ -44,9 +41,83 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> anyhow::Result<()> {
+fn usage_error(problem: &str) -> ExitCode {
+    eprintln!("{}", cli::usage_error(problem));
+    ExitCode::from(cli::USAGE_ERROR)
+}
+
+fn run(question: Option<String>, model: Option<String>) -> anyhow::Result<ExitCode> {
     let home = config::home_dir()?;
-    let loaded = config::load_or_create(&home)?;
+    let mut loaded = config::load_or_create(&home)?;
+
+    // -m NAME: use that model for this run (the config file isn't changed).
+    if let Some(name) = model {
+        if !loaded.config.models.iter().any(|m| m.name == name) {
+            let names: Vec<&str> = loaded
+                .config
+                .models
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect();
+            let known = if names.is_empty() {
+                "no models are configured yet".to_string()
+            } else {
+                format!("models: {}", names.join(", "))
+            };
+            return Ok(usage_error(&format!("no model named \"{name}\" ({known})")));
+        }
+        loaded.config.active_model = name;
+    }
+
+    match question {
+        Some(question) => answer(&loaded, &question),
+        None => chat(&loaded).map(|()| ExitCode::SUCCESS),
+    }
+}
+
+/// One-shot mode: print the answer to `question` and exit. Text piped in
+/// is added below the question.
+fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
+    if loaded.created {
+        eprintln!("Created a default config: {}", loaded.path.display());
+    }
+    let Some(model) = loaded.config.active() else {
+        anyhow::bail!(
+            "no model selected. Use -m NAME, or choose one with /model in the chat (config: {})",
+            loaded.path.display()
+        );
+    };
+
+    let mut text = question.to_string();
+    if !io::stdin().is_terminal() {
+        let mut piped = String::new();
+        io::stdin()
+            .read_to_string(&mut piped)
+            .context("could not read the text piped in")?;
+        if !piped.trim().is_empty() {
+            text = format!("{question}\n\n{}", piped.trim_end());
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().context("could not start async runtime")?;
+    let client = client::Client::new()?;
+    // Ctrl+C before the answer starts quits; during it, it stops the answer.
+    let mut interrupts = chat::Interrupts::install(&rt, true);
+    let mut out = io::stdout().lock();
+    match chat::answer_once(&rt, &client, model, &text, &mut interrupts, &mut out) {
+        Ok(Ok(chat::Reply::Complete(_))) => Ok(ExitCode::SUCCESS),
+        Ok(Ok(chat::Reply::Cancelled(_))) => Ok(ExitCode::from(130)),
+        Ok(Err(e)) => {
+            eprintln!("error: {e}");
+            Ok(ExitCode::FAILURE)
+        }
+        // The reader went away (e.g. `| head`): nothing left to do.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
+        Err(e) => Err(e).context("could not write the answer"),
+    }
+}
+
+fn chat(loaded: &config::Loaded) -> anyhow::Result<()> {
     let config = &loaded.config;
 
     let mut notices = Vec::new();

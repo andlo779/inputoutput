@@ -183,6 +183,46 @@ impl Interrupts {
     }
 }
 
+/// One-shot mode: send `text` to `model`, stream the answer to `out` and
+/// end it with a newline. Ctrl+C (through `interrupts`) stops it.
+/// The outer `Err` is a failure to write `out`.
+pub fn answer_once(
+    rt: &Runtime,
+    client: &Client,
+    model: &ModelConfig,
+    text: &str,
+    interrupts: &mut Interrupts,
+    out: &mut impl Write,
+) -> io::Result<Result<Reply, ClientError>> {
+    let api_key = model.api_key();
+    let mut session = Session::new();
+    let mut write_err = None;
+    let mut ends_with_newline = true;
+    interrupts.capture();
+    let result = rt.block_on(session.send(
+        client,
+        model,
+        api_key.as_deref(),
+        text,
+        |delta| {
+            if write_err.is_none() {
+                ends_with_newline = delta.ends_with('\n');
+                write_err = write!(out, "{delta}").and_then(|()| out.flush()).err();
+            }
+        },
+        interrupts.next(),
+    ));
+    interrupts.release();
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    if !ends_with_newline {
+        writeln!(out)?;
+    }
+    out.flush()?;
+    Ok(result)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Exit,
@@ -1696,5 +1736,47 @@ mod tests {
             out.contains("No model selected. Add one with /add-model."),
             "{out}"
         );
+    }
+
+    #[test]
+    fn answer_once_streams_and_ends_with_a_newline() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let (_tx, mut interrupts) = Interrupts::manual();
+
+        let mut out = Vec::new();
+        let reply = answer_once(&rt, &client, &m, "hi", &mut interrupts, &mut out).unwrap();
+        assert_eq!(reply.unwrap(), complete("reply 1"));
+        assert_eq!(String::from_utf8(out).unwrap(), "reply 1\n");
+
+        let mut out = Vec::new();
+        let err = answer_once(&rt, &client, &m, "fail", &mut interrupts, &mut out)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn answer_once_stops_on_ctrl_c() {
+        let rt = Runtime::new().unwrap();
+        let url = rt.block_on(streaming_server(vec![
+            (Duration::ZERO, delta_event("partial")),
+            (Duration::from_secs(30), DONE_EVENT.into()),
+        ]));
+        let client = Client::new().unwrap();
+        let (tx, mut interrupts) = Interrupts::manual();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            tx.send_modify(|n| *n += 1);
+        });
+        let mut out = Vec::new();
+        let reply = answer_once(&rt, &client, &model(&url), "hi", &mut interrupts, &mut out)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, Reply::Cancelled("partial".into()));
+        assert_eq!(String::from_utf8(out).unwrap(), "partial\n");
     }
 }

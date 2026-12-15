@@ -150,9 +150,11 @@ Changes made by hand are read on the next start. Changes made in the app
 ## Usage
 
 ```sh
-inputoutput            # start the chat
-inputoutput --version  # or -V: print the version
-inputoutput --help     # or -h: options and where the config file is
+inputoutput                    # start the chat
+inputoutput "What is a monad?" # answer one question and exit (see below)
+inputoutput -m local           # or --model: use another model for this run
+inputoutput --version          # or -V: print the version
+inputoutput --help             # or -h: options and where the config file is
 ```
 
 Type a message and press Enter. While a reply streams in, Ctrl+C stops it;
@@ -206,13 +208,35 @@ also works over SSH and in containers. Most modern terminals support this
 ask first or have it turned off. Terminal.app on macOS doesn't support it.
 Inside tmux, it needs `set -g set-clipboard on`.
 
-## Piped input
+## One-shot mode and scripts
 
-When input doesn't come from a terminal, every line is one message and the
-replies go to stdout:
+Give a question on the command line to get just the answer, without the
+banner or prompt, so it can go into files and other tools:
 
 ```sh
-printf 'Name three prime numbers\n' | inputoutput
+inputoutput "Name three prime numbers"
+inputoutput explain the difference between TCP and UDP   # quotes optional
+inputoutput -m local "Translate to Swedish: good morning"
+```
+
+Text piped in is added below the question:
+
+```sh
+git diff | inputoutput "Write a commit message for this change"
+cat error.log | inputoutput "What went wrong?" > analysis.md
+```
+
+`-m NAME` picks a model from the config for this run only; the config isn't
+changed. Errors go to stderr. Exit codes: `0` success, `1` error (e.g. the
+server can't be reached), `2` wrong usage (e.g. an unknown model name),
+`130` stopped with Ctrl+C. To ask something that starts with `-`, put `--`
+before it: `inputoutput -- "-1 mod 3 in Python?"`.
+
+Without a question, piped input is read as a conversation: every line is one
+message and the replies go to stdout.
+
+```sh
+printf 'Name three prime numbers\nNow three more\n' | inputoutput
 ```
 
 `/model <name>` works in this mode. Commands that ask questions
