@@ -1,5 +1,6 @@
 mod banner;
 mod chat;
+mod cli;
 mod client;
 mod clipboard;
 mod config;
@@ -15,6 +16,25 @@ use std::process::ExitCode;
 use anyhow::Context;
 
 fn main() -> ExitCode {
+    match cli::parse(std::env::args_os().skip(1)) {
+        Ok(cli::Action::Chat) => {}
+        Ok(cli::Action::Version) => {
+            println!("{}", cli::version());
+            return ExitCode::SUCCESS;
+        }
+        Ok(cli::Action::Help) => {
+            // Show where the config is without creating it.
+            let path = config::home_dir()
+                .ok()
+                .map(|home| config::config_file(&config::config_dir(&home)));
+            println!("{}", cli::help(path.as_deref()));
+            return ExitCode::SUCCESS;
+        }
+        Err(problem) => {
+            eprintln!("{}", cli::usage_error(&problem));
+            return ExitCode::from(cli::USAGE_ERROR);
+        }
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

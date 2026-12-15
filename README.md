@@ -149,6 +149,12 @@ Changes made by hand are read on the next start. Changes made in the app
 
 ## Usage
 
+```sh
+inputoutput            # start the chat
+inputoutput --version  # or -V: print the version
+inputoutput --help     # or -h: options and where the config file is
+```
+
 Type a message and press Enter. While a reply streams in, Ctrl+C stops it;
 the part that arrived stays in the conversation.
 
