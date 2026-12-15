@@ -18,6 +18,9 @@ use crate::wizard::{self, ListModels, Ui};
 #[derive(Debug, Default)]
 pub struct Session {
     history: Vec<Message>,
+    /// The last message sent, for `/retry`, and whether its turn is still
+    /// at the end of the history (it isn't after an error).
+    last_sent: Option<(String, bool)>,
 }
 
 impl Session {
@@ -32,6 +35,18 @@ impl Session {
 
     pub fn clear(&mut self) {
         self.history.clear();
+        self.last_sent = None;
+    }
+
+    /// The last message sent, with its turn removed from the history so it
+    /// can be sent again. `None` if nothing was sent since the last clear.
+    pub fn take_retry(&mut self) -> Option<String> {
+        let (text, in_history) = self.last_sent.take()?;
+        if in_history {
+            // The user message and the (complete or partial) reply.
+            self.history.truncate(self.history.len().saturating_sub(2));
+        }
+        Some(text)
     }
 
     /// Send `text` with the whole history, calling `on_delta` for each
@@ -64,26 +79,29 @@ impl Session {
                 () = cancel => None,
             }
         };
-        match result {
+        let (reply, kept) = match result {
             Some(Ok(reply)) => {
                 self.history
                     .push(Message::new(Role::Assistant, reply.clone()));
-                Ok(Reply::Complete(reply))
+                (Ok(Reply::Complete(reply)), true)
             }
             Some(Err(e)) => {
                 self.history.pop();
-                Err(e)
+                (Err(e), false)
             }
             None => {
-                if partial.is_empty() {
-                    self.history.pop();
-                } else {
+                let kept = !partial.is_empty();
+                if kept {
                     self.history
                         .push(Message::new(Role::Assistant, partial.clone()));
+                } else {
+                    self.history.pop();
                 }
-                Ok(Reply::Cancelled(partial))
+                (Ok(Reply::Cancelled(partial)), kept)
             }
-        }
+        };
+        self.last_sent = Some((text.to_string(), kept));
+        reply
     }
 }
 
@@ -174,6 +192,8 @@ pub enum Command {
     /// Switch the active model; optional name.
     Model(Option<String>),
     Models,
+    /// Send the last message again.
+    Retry,
     /// Copy the last reply; optional `code` for its last code block.
     Copy(Option<String>),
     /// Optional model name given after the command.
@@ -202,6 +222,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "model" => Command::Model(arg),
         "models" => Command::Models,
         "copy" => Command::Copy(arg),
+        "retry" => Command::Retry,
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
         _ => Command::Unknown(line.to_string()),
@@ -243,6 +264,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: true,
     },
     CommandInfo {
+        name: "/retry",
+        description: "send the last message again",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/copy",
         description: "copy the last reply (/copy code: its last code block)",
         takes_model: false,
@@ -268,6 +294,7 @@ pub const HELP: &str = "\
 Commands:
   /model [name]         switch the model (the conversation continues)
   /models               list the models
+  /retry                send the last message again (to the current model)
   /copy [code]          copy the last reply (or its last code block)
   /add-model            add a model connection (wizard)
   /edit-model [name]    change a model connection
@@ -333,6 +360,7 @@ impl Repl<'_> {
                 Some(Command::AddModel) => self.wizard(&mut out, Self::add_model, None)?,
                 Some(Command::Model(name)) => self.wizard(&mut out, Self::choose_model, name)?,
                 Some(Command::Models) => self.list_models(&mut out)?,
+                Some(Command::Retry) => self.retry(&mut session, &mut out)?,
                 Some(Command::Copy(what)) => self.copy(&session, what.as_deref(), &mut out)?,
                 Some(Command::EditModel(name)) => self.wizard(&mut out, Self::edit_model, name)?,
                 Some(Command::RemoveModel(name)) => {
@@ -349,12 +377,7 @@ impl Repl<'_> {
     /// Stream one reply to `out`; Ctrl+C stops it.
     fn reply(&mut self, session: &mut Session, text: &str, out: &mut impl Write) -> io::Result<()> {
         let Some(model) = self.config.active() else {
-            let hint = if self.config.models.is_empty() {
-                "Add one with /add-model."
-            } else {
-                "Choose one with /model."
-            };
-            return writeln!(out, "No model selected. {hint}\n");
+            return self.no_model(out);
         };
         let api_key = model.api_key();
 
@@ -417,6 +440,28 @@ impl Repl<'_> {
             );
         }
         self.wizard(out, Self::choose_model, None)
+    }
+
+    fn no_model(&self, out: &mut impl Write) -> io::Result<()> {
+        let hint = if self.config.models.is_empty() {
+            "Add one with /add-model."
+        } else {
+            "Choose one with /model."
+        };
+        writeln!(out, "No model selected. {hint}\n")
+    }
+
+    /// Replace the last turn with a new reply to the same message.
+    fn retry(&mut self, session: &mut Session, out: &mut impl Write) -> io::Result<()> {
+        // Check first, so the last turn isn't lost when nothing can be sent.
+        if self.config.active().is_none() {
+            return self.no_model(out);
+        }
+        let Some(text) = session.take_retry() else {
+            return writeln!(out, "Nothing to retry yet.\n");
+        };
+        writeln!(out, "Retrying: {}", preview(&text))?;
+        self.reply(session, &text, out)
     }
 
     /// Put the last reply (or its last code block) on the clipboard.
@@ -781,6 +826,20 @@ fn pick<'c>(
         .map(|i| Picked::Model(&config.models[i])))
 }
 
+/// The first line of `text`, shortened to about 60 characters.
+fn preview(text: &str) -> String {
+    const MAX: usize = 60;
+    let first = text.lines().next().unwrap_or("");
+    let more = text.lines().nth(1).is_some();
+    if first.chars().count() > MAX {
+        format!("{}…", first.chars().take(MAX).collect::<String>())
+    } else if more {
+        format!("{first} …")
+    } else {
+        first.to_string()
+    }
+}
+
 fn names(config: &Config) -> Vec<String> {
     config.models.iter().map(|m| m.name.clone()).collect()
 }
@@ -845,6 +904,60 @@ mod tests {
     ) -> Result<Reply, ClientError> {
         s.send(client, m, None, text, |_| {}, std::future::pending())
             .await
+    }
+
+    #[tokio::test]
+    async fn retry_takes_back_the_last_turn() {
+        let server = echo_server().await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let mut s = Session::new();
+        assert_eq!(s.take_retry(), None);
+
+        send(&mut s, &client, &m, "a").await.unwrap();
+        send(&mut s, &client, &m, "b").await.unwrap();
+        assert_eq!(s.take_retry().as_deref(), Some("b"));
+        assert_eq!(s.history().len(), 2, "only the turn for b is removed");
+        // Only once: a second retry without sending has nothing.
+        assert_eq!(s.take_retry(), None);
+        assert_eq!(s.history().len(), 2);
+
+        // A failed message isn't in the history; retry sends it again.
+        send(&mut s, &client, &m, "a").await.unwrap();
+        send(&mut s, &client, &m, "fail").await.unwrap_err();
+        assert_eq!(s.history().len(), 4);
+        assert_eq!(s.take_retry().as_deref(), Some("fail"));
+        assert_eq!(s.history().len(), 4, "earlier turns stay");
+
+        s.clear();
+        assert_eq!(s.take_retry(), None);
+    }
+
+    #[tokio::test]
+    async fn retry_after_repeated_text_that_failed_keeps_the_first_turn() {
+        let server = echo_server().await;
+        let client = Client::new().unwrap();
+        let ok = model(&server.uri());
+        let broken = model("http://127.0.0.1:9");
+        let mut s = Session::new();
+        send(&mut s, &client, &ok, "same").await.unwrap();
+        send(&mut s, &client, &broken, "same").await.unwrap_err();
+        assert_eq!(s.take_retry().as_deref(), Some("same"));
+        assert_eq!(
+            s.history(),
+            [
+                Message::new(Role::User, "same"),
+                Message::new(Role::Assistant, "reply 1")
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_shortens() {
+        assert_eq!(preview("hi"), "hi");
+        assert_eq!(preview("line 1\nline 2"), "line 1 …");
+        let long = "x".repeat(70);
+        assert_eq!(preview(&long), format!("{}…", "x".repeat(60)));
     }
 
     fn complete(text: &str) -> Reply {
@@ -945,6 +1058,9 @@ mod tests {
                 Message::new(Role::Assistant, "Hel")
             ]
         );
+        // A retry replaces the stopped reply.
+        assert_eq!(s.take_retry().as_deref(), Some("hi"));
+        assert!(s.history().is_empty());
     }
 
     #[tokio::test]
@@ -1539,5 +1655,46 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("\x1b]52"), "{out}");
+    }
+
+    #[test]
+    fn repl_retry() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let (_tx, interrupts) = Interrupts::manual();
+        let input = "/retry\nhi\nthere\n/retry\nfail\n/retry\n/clear\n/retry\n";
+        let mut out = Vec::new();
+        repl(&rt, &client, &m, interrupts)
+            .run(PlainInput(input.as_bytes()), &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+
+        let p = "[mock] ❯ ";
+        let expected = [
+            format!("{p}Nothing to retry yet.\n\n"),
+            format!("{p}reply 1\n\n"),
+            format!("{p}reply 3\n\n"),
+            // The turn for "there" is replaced, so the count stays 3.
+            format!("{p}Retrying: there\nreply 3\n\n"),
+            format!("{p}error: API error (500): boom\n\n"),
+            format!("{p}Retrying: fail\nerror: API error (500): boom\n\n"),
+            format!("{p}Conversation cleared.\n"),
+            format!("{p}Nothing to retry yet.\n\n"),
+            format!("{p}\n"),
+        ]
+        .concat();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn retry_without_a_model_keeps_the_turn() {
+        let fx = Fixture::new(r#"{"active_model": "", "models": []}"#);
+        let out = fx.run_plain("/retry\n");
+        assert!(
+            out.contains("No model selected. Add one with /add-model."),
+            "{out}"
+        );
     }
 }

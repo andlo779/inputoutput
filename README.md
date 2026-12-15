@@ -164,6 +164,7 @@ the part that arrived stays in the conversation.
 |---|---|
 | `/model [name]` | Switch the model. Without a name you get a list. The conversation continues. |
 | `/models` | List the models; `*` marks the active one. |
+| `/retry` | Send your last message again and replace the answer. Uses the current model, so `/model other` then `/retry` compares models. |
 | `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
 | `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
 | `/edit-model [name]` | Change a model. |
