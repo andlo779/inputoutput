@@ -31,7 +31,7 @@ jobs:
         run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
 
   build:
-    name: build ${{ matrix.target }}
+    name: build ${{ matrix.name }}
     needs: draft
     permissions:
       contents: write
@@ -41,34 +41,48 @@ jobs:
         include:
           # Linux binaries are built on an older Ubuntu, because a binary
           # only runs on systems with the same or a newer glibc.
-          - target: x86_64-unknown-linux-gnu
+          - name: linux x86_64
             os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+          - name: linux aarch64
             os: ubuntu-22.04-arm
-          - target: aarch64-apple-darwin
+            targets: aarch64-unknown-linux-gnu
+          # Both macOS binaries come from one Apple Silicon runner (Intel is
+          # cross-compiled). Free macOS runners can be slow to start, so one
+          # job instead of two halves the chance of a release stuck waiting.
+          - name: macos
             os: macos-latest
-          # Cross-compiled on the Apple Silicon runner.
-          - target: x86_64-apple-darwin
-            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    env:
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v5
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup toolchain install stable --profile minimal
           rustup default stable
+          for target in $TARGETS; do rustup target add "$target"; done
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          for target in $TARGETS; do
+            cargo build --release --locked --target "$target"
+          done
       - name: Package
         run: |
-          name="inputoutput-$TAG-${{ matrix.target }}"
-          mkdir "$name"
-          cp "target/${{ matrix.target }}/release/inputoutput" README.md LICENSE "$name/"
-          tar -czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+          for target in $TARGETS; do
+            name="inputoutput-$TAG-$target"
+            mkdir "$name"
+            cp "target/$target/release/inputoutput" README.md LICENSE "$name/"
+            tar -czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          done
       - name: Upload to the draft release
-        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256"
+        run: |
+          for target in $TARGETS; do
+            archive="inputoutput-$TAG-$target.tar.gz"
+            gh release upload "$TAG" "$archive" "$archive.sha256"
+          done
 
   publish:
     name: publish release
