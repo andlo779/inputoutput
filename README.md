@@ -21,7 +21,8 @@ Blinking cursor waits,
   prompt. Switch with `/model` without losing the conversation.
 - Add, change and remove models from inside the app, or edit the config file
   by hand. Comments in the file are kept when the app saves it.
-- Multi-line input, Tab completion for commands and model names.
+- Send files along with a message: `explain @src/main.rs`.
+- Multi-line input, Tab completion for commands, model names and file paths.
 - Runs on Linux and macOS. The conversation lives in memory only and is gone
   when you quit.
 
@@ -168,6 +169,25 @@ inputoutput --help             # or -h: options and where the config file is
 Type a message and press Enter. While a reply streams in, Ctrl+C stops it;
 the part that arrived stays in the conversation.
 
+### Sending files
+
+Mention a file with `@` and its contents are sent with the message:
+
+```
+[local] ❯ What does @src/main.rs do? Compare it with @old/main.rs
+Attached src/main.rs (183 lines, 5.9 KB)
+Attached old/main.rs (120 lines, 3.4 KB)
+```
+
+- Paths are relative to the folder you started the app in; `~/` is your
+  home folder. Put paths with spaces in quotes: `@"my notes.txt"`.
+- Tab after `@` completes the path.
+- The files stay in the conversation, so you can ask follow-up questions
+  about them. `/retry` sends them again.
+- Text files up to 1 MB. If a file is missing, is a folder or isn't text,
+  nothing is sent; press Up to fix the message.
+- `@` only counts at the start of a word, so `name@example.com` is just text.
+
 ### Commands
 
 | Command | |
@@ -191,7 +211,7 @@ the part that arrived stays in the conversation.
 | Shift+Enter | New line (terminals with the kitty keyboard protocol, see below) |
 | Alt+Enter, Ctrl+J | New line (every terminal) |
 | `\` at the end of a line, then Enter | Continue on the next line |
-| Tab, Shift+Tab | Complete commands and model names, move through the choices |
+| Tab, Shift+Tab | Complete commands, model names and `@` paths, move through the choices |
 | Up / Down | Move between lines; at the first/last line, recall earlier inputs |
 | Ctrl+C | Stop the reply / clear the input / cancel a wizard |
 | Ctrl+D | Quit (on an empty line) |
@@ -225,6 +245,7 @@ banner or prompt, so it can go into files and other tools:
 inputoutput "Name three prime numbers"
 inputoutput explain the difference between TCP and UDP   # quotes optional
 inputoutput -m local "Translate to Swedish: good morning"
+inputoutput "Find the bug in @src/parser.rs"             # @ works here too
 ```
 
 Text piped in is added below the question:

@@ -8,8 +8,8 @@
 //!
 //! Pasted text (bracketed paste) is inserted as a whole and never submitted
 //! halfway. Up/Down move between lines and, at the first/last line, recall
-//! earlier inputs from this session. Tab completes slash commands and model
-//! names.
+//! earlier inputs from this session. Tab completes slash commands, model
+//! names and `@` file paths.
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
@@ -22,6 +22,9 @@ use reedline::{
     ValidationResult, Validator, default_emacs_keybindings,
 };
 
+use std::path::Path;
+
+use crate::attach;
 use crate::chat::COMMANDS;
 
 /// Max number of inputs kept for Up/Down recall (in memory only).
@@ -133,11 +136,35 @@ impl Completer for CommandCompleter {
     }
 }
 
-/// Suggestions for the text before the cursor (`line[..pos]`).
+/// Suggestions for the text before the cursor (`line[..pos]`). Paths after
+/// `@` start from the current folder.
 pub fn suggest(line: &str, pos: usize, model_names: &[String]) -> Vec<Suggestion> {
+    let base = std::env::current_dir().unwrap_or_default();
+    suggest_in(line, pos, model_names, &base, dirs::home_dir().as_deref())
+}
+
+fn suggest_in(
+    line: &str,
+    pos: usize,
+    model_names: &[String],
+    base: &Path,
+    home: Option<&Path>,
+) -> Vec<Suggestion> {
     let Some(before) = line.get(..pos) else {
         return Vec::new();
     };
+    if let Some((start, typed)) = mention_at_cursor(before) {
+        return attach::complete_path(typed, base, home)
+            .into_iter()
+            .map(|value| Suggestion {
+                // Go on typing after a file, not after a folder.
+                append_whitespace: !value.ends_with('/'),
+                value,
+                span: Span::new(start, pos),
+                ..Suggestion::default()
+            })
+            .collect();
+    }
     if !before.starts_with('/') || before.contains('\n') {
         return Vec::new();
     }
@@ -173,6 +200,22 @@ pub fn suggest(line: &str, pos: usize, model_names: &[String]) -> Vec<Suggestion
                 .collect()
         }
     }
+}
+
+/// The `@` mention the cursor is in: where its path starts and the path
+/// typed so far (maybe starting with `"`).
+fn mention_at_cursor(before: &str) -> Option<(usize, &str)> {
+    let at = before.rfind('@')?;
+    let word_start = before[..at]
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace);
+    let typed = &before[at + 1..];
+    let one_path = match typed.strip_prefix('"') {
+        Some(quoted) => !quoted.contains('"'),
+        None => !typed.contains(char::is_whitespace),
+    };
+    (word_start && one_path).then_some((at + 1, typed))
 }
 
 /// Emacs-style bindings plus newline keys. Alt+Enter and Shift+Enter
@@ -368,6 +411,23 @@ mod tests {
         // Position inside a multi-byte character is ignored safely.
         assert!(suggest("/é", 2, &names()).is_empty());
         assert!(suggest("/edit-model x\nmore", 19, &names()).is_empty());
+    }
+
+    #[test]
+    fn completes_paths_after_at() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "").unwrap();
+        std::fs::write(dir.path().join("my notes.txt"), "").unwrap();
+        let s = |line: &str| values(suggest_in(line, line.len(), &[], dir.path(), None));
+        assert_eq!(s("explain @s"), [("src/".into(), 9, 10, false)]);
+        assert_eq!(s("explain @src/m"), [("src/main.rs".into(), 9, 14, true)]);
+        assert_eq!(s("/help @my"), [("\"my notes.txt\"".into(), 7, 9, true)]);
+        assert_eq!(s("@\"my n"), [("\"my notes.txt\"".into(), 1, 6, true)]);
+        // Not in a mention: an email address, or past the path.
+        assert!(s("a@s").is_empty());
+        assert!(s("@src/main.rs and").is_empty());
+        assert!(s("@\"my notes.txt\" a").is_empty());
     }
 
     #[test]

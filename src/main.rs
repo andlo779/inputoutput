@@ -1,3 +1,4 @@
+mod attach;
 mod banner;
 mod chat;
 mod cli;
@@ -88,14 +89,17 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
         );
     };
 
-    let mut text = question.to_string();
+    // Files mentioned with @path go along with the question.
+    let base = std::env::current_dir().context("could not read the current folder")?;
+    let (mut text, _) =
+        attach::expand(question, &base, dirs::home_dir().as_deref()).map_err(anyhow::Error::msg)?;
     if !io::stdin().is_terminal() {
         let mut piped = String::new();
         io::stdin()
             .read_to_string(&mut piped)
             .context("could not read the text piped in")?;
         if !piped.trim().is_empty() {
-            text = format!("{question}\n\n{}", piped.trim_end());
+            text = format!("{text}\n\n{}", piped.trim_end());
         }
     }
 

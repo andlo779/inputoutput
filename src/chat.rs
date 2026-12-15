@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
+use crate::attach;
 use crate::client::{Client, ClientError, Message, Role};
 use crate::clipboard;
 use crate::config::{self, Config, Edit, ModelConfig};
@@ -343,12 +344,16 @@ Commands:
   /help                 show this help
   /exit                 quit (or press Ctrl+D)
 
+Files:
+  @path                 send a file with the message, e.g. explain @src/main.rs
+                        (quotes for spaces: @\"my notes.txt\"; Tab completes)
+
 Keys:
   Enter                 send
   Shift+Enter           new line (terminals with the kitty keyboard protocol)
   Alt+Enter, Ctrl+J     new line (every terminal)
   \\ then Enter          continue on the next line
-  Tab                   complete commands and model names
+  Tab                   complete commands, model names and @paths
   Up / Down             move between lines, recall earlier inputs
   Ctrl+C                stop the current reply / clear the input / cancel a wizard";
 
@@ -409,9 +414,39 @@ impl Repl<'_> {
                 Some(Command::Unknown(cmd)) => {
                     writeln!(out, "Unknown command: {cmd} (type /help)")?;
                 }
-                None => self.reply(&mut session, text, &mut out)?,
+                None => self.send_message(&mut session, text, &mut out)?,
             }
         }
+    }
+
+    /// Send a message typed by the user, with the files it mentions
+    /// (`@path`). If a file can't be attached, nothing is sent.
+    fn send_message(
+        &mut self,
+        session: &mut Session,
+        text: &str,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.config.active().is_none() {
+            return self.no_model(out);
+        }
+        let base = std::env::current_dir().unwrap_or_default();
+        let home = dirs::home_dir();
+        let (text, files) = match attach::expand(text, &base, home.as_deref()) {
+            Ok(expanded) => expanded,
+            Err(problem) => {
+                let hint = if self.interactive {
+                    " (press Up to edit the message)"
+                } else {
+                    ""
+                };
+                return writeln!(out, "{problem}. Nothing was sent{hint}.\n");
+            }
+        };
+        for file in &files {
+            writeln!(out, "Attached {}", file.summary())?;
+        }
+        self.reply(session, &text, out)
     }
 
     /// Stream one reply to `out`; Ctrl+C stops it.
@@ -1726,6 +1761,47 @@ mod tests {
         ]
         .concat();
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn mentioned_files_are_sent_with_the_message() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let file = file.display().to_string();
+
+        let (_tx, interrupts) = Interrupts::manual();
+        let input = format!("read @{file}\n@{file}.missing too\n/retry\n");
+        let mut out = Vec::new();
+        repl(&rt, &client, &m, interrupts)
+            .run(PlainInput(input.as_bytes()), &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+
+        let p = "[mock] ❯ ";
+        let expected = [
+            format!("{p}Attached {file} (1 line, 6 bytes)\nreply 1\n\n"),
+            format!("{p}@{file}.missing: no such file. Nothing was sent.\n\n"),
+            format!("{p}Retrying: read @{file} …\nreply 1\n\n"),
+            format!("{p}\n"),
+        ]
+        .concat();
+        assert_eq!(out, expected);
+
+        // Both requests (the message and its retry) carry the file.
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in requests {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(
+                body["messages"][0]["content"],
+                format!("read @{file}\n\nFile: {file}\n```\nhello\n```")
+            );
+        }
     }
 
     #[test]
