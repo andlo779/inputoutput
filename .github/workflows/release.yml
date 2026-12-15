@@ -79,3 +79,38 @@ jobs:
     steps:
       - name: Publish the draft
         run: gh release edit "$TAG" --draft=false
+
+  # Points the Homebrew formula at the new release. Needs the secret
+  # HOMEBREW_TAP_DEPLOY_KEY: a private SSH key whose public key is a deploy
+  # key with write access on andlo779/homebrew-tap. If this job fails, the
+  # release itself is already published; re-run the job after fixing it.
+  homebrew:
+    name: update Homebrew formula
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: inputoutput
+      - uses: actions/checkout@v5
+        with:
+          repository: andlo779/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+      - name: Write the formula
+        run: |
+          gh release download "$TAG" --pattern '*.sha256' --dir sums
+          inputoutput/packaging/homebrew-formula.sh "${TAG#v}" sums > tap/Formula/inputoutput.rb
+      - name: Commit and push
+        working-directory: tap
+        run: |
+          if git diff --quiet; then
+            echo "The formula is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "feat: update inputoutput to ${TAG#v}"
+          git push

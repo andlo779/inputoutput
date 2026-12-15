@@ -28,7 +28,7 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
         job was cancelled once while waiting for a runner, a re-run fixed it)
         Tested: Linux aarch64 binary here, macOS arm64 binary by the user (M5 Pro).
 
-**Next step:** pick from the Todo list below (v0.2.0 released 2026-12-15; suggested: Homebrew tap). Notes:
+**Next step:** pick from the Todo list below (v0.2.0 released 2026-12-15; Homebrew tap live). Notes:
 - The repo is SHA-1. The first GitHub repo was created as SHA-256 (GitHub
   preview since 2026-12-01) and `actions/checkout` couldn't fetch it, so the
   history was converted with `git fast-export | git fast-import` and pushed to
@@ -105,11 +105,13 @@ the Homebrew tap once `--version` exists.
       separately, e.g. greyed out, or hide it with a setting.
 - [ ] `/save [file]`: write the conversation to a Markdown file (opt-in; history
       stays session-only otherwise).
-- [ ] Homebrew tap: repo `andlo779/homebrew-tap` with a formula using the
-      release binaries (`brew install andlo779/tap/inputoutput`, macOS and
-      Linux). Optional: let the release workflow update the formula (needs a
-      token secret set up by the user). homebrew-core only once the project is
-      better known.
+- [x] Homebrew tap: repo `andlo779/homebrew-tap` (one tap for all tools)
+      with `Formula/inputoutput.rb` using the release binaries
+      (`brew install andlo779/tap/inputoutput`, macOS and Linux). Tested by
+      the user on macOS with v0.2.0. The release workflow's `homebrew` job
+      regenerates the formula (`packaging/homebrew-formula.sh`) and pushes it
+      to the tap with the deploy key in the secret `HOMEBREW_TAP_DEPLOY_KEY`.
+      Not done: homebrew-core once the project is better known.
 
 ---
 

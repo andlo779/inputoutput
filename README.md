@@ -27,6 +27,14 @@ Blinking cursor waits,
 
 ## Install
 
+### Homebrew (macOS and Linux)
+
+```sh
+brew install andlo779/tap/inputoutput
+```
+
+Update later with `brew upgrade inputoutput`.
+
 ### Download a binary
 
 Each [release](https://github.com/andlo779/inputoutput/releases) has
@@ -280,6 +288,13 @@ and every pull request.
 3. The release workflow builds the four binaries and publishes them as a
    GitHub release. The tag must match the version in `Cargo.toml`, or the
    workflow stops before building anything.
+4. After publishing, the workflow updates `Formula/inputoutput.rb` in
+   [homebrew-tap](https://github.com/andlo779/homebrew-tap) with the new
+   version and checksums (`packaging/homebrew-formula.sh`), so
+   `brew upgrade` picks up the release. This needs the secret
+   `HOMEBREW_TAP_DEPLOY_KEY`: a private SSH key whose public key is a deploy
+   key with write access on the tap. If only this job fails, the release is
+   already out; fix the cause and re-run the job.
 
 ## License
 
