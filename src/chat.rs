@@ -1786,7 +1786,11 @@ mod tests {
         let expected = [
             format!("{p}Attached {file} (1 line, 6 bytes)\nreply 1\n\n"),
             format!("{p}@{file}.missing: no such file. Nothing was sent.\n\n"),
-            format!("{p}Retrying: read @{file} …\nreply 1\n\n"),
+            // Long temp paths (macOS) are shortened in the preview.
+            format!(
+                "{p}Retrying: {}\nreply 1\n\n",
+                preview(&format!("read @{file}\nFile: …"))
+            ),
             format!("{p}\n"),
         ]
         .concat();
