@@ -28,7 +28,7 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
         job was cancelled once while waiting for a runner, a re-run fixed it)
         Tested: Linux aarch64 binary here, macOS arm64 binary by the user (M5 Pro).
 
-**Next step:** pick from the Todo list below (suggested: one-shot mode; release v0.2.0 after that). Notes:
+**Next step:** pick from the Todo list below (suggested: release v0.2.0). Notes:
 - The repo is SHA-1. The first GitHub repo was created as SHA-256 (GitHub
   preview since 2026-12-01) and `actions/checkout` couldn't fetch it, so the
   history was converted with `git fast-export | git fast-import` and pushed to
@@ -87,9 +87,11 @@ the Homebrew tap once `--version` exists.
       (`GET {base_url}/models`) and offer the IDs; fall back to typing when the
       server doesn't support it. The key is now asked before the model ID
       (listing may need it); 10 s timeout; Ctrl+C skips the list.
-- [ ] One-shot mode: `inputoutput "question"` and
+- [x] One-shot mode: `inputoutput "question"` and
       `git diff | inputoutput "write a commit message"` print the answer and
-      exit (today piped input sends every line as its own message).
+      exit. Plus `-m/--model NAME` for this run (chat too). Exit codes 0/1/2/130;
+      `| head` ends quietly. Piped input without a question still chats line
+      by line.
 - [ ] `/file path`: add a file's contents to the next message.
 - [ ] Keyboard shortcut for the model picker (e.g. Alt+M, maybe F2 for macOS
       terminals without "Option as Meta"); keeps the text typed so far.
