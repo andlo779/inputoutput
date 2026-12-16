@@ -28,7 +28,7 @@ configured OpenAI-compatible model, and the reply streams back into the terminal
         job was cancelled once while waiting for a runner, a re-run fixed it)
         Tested: Linux aarch64 binary here, macOS arm64 binary by the user (M5 Pro).
 
-**Next step:** pick from the Todo list below (v0.2.0 released 2026-12-15; Homebrew tap live). Notes:
+**Next step:** pick from the Todo list below (v0.3.0 released 2026-12-16; Homebrew tap live). Notes:
 - The repo is SHA-1. The first GitHub repo was created as SHA-256 (GitHub
   preview since 2026-12-01) and `actions/checkout` couldn't fetch it, so the
   history was converted with `git fast-export | git fast-import` and pushed to
