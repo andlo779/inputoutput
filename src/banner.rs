@@ -139,6 +139,7 @@ mod tests {
             system_prompt: None,
             share_profile: None,
             tools: None,
+            context_window: None,
         }
     }
 

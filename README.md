@@ -152,6 +152,7 @@ is created with permissions `0600`, because it can contain API keys.
 | `api_key_env` | no | Name of an environment variable that holds the key. Used when `api_key` is not set. |
 | `temperature` | no | 0 to 2. Lower is more focused, higher more varied. Left out = server default. |
 | `system_prompt` | no | Instructions sent before the conversation, e.g. the tone or language of the answers. |
+| `context_window` | no | How many tokens the model can take in, e.g. `32768`. Only needed if the server doesn't say (see [Long conversations](#long-conversations)). |
 | `tools` | no | `false`: don't offer tools to this model (see [Tools](#tools)). Default: offered. |
 | `share_profile` | no | `false`: this model doesn't get your profile (see [Your profile](#your-profile)). Default: it does. |
 
@@ -361,6 +362,25 @@ have no memory of their own between messages. A model can only take in so
 much (its *context window*); beyond that, servers drop the oldest messages.
 Ollama does that silently, and its default window is small unless you
 raise it (`OLLAMA_CONTEXT_LENGTH`).
+
+After the first answer, the prompt shows how full the context is:
+
+```
+[local · 3.2k/32k] ❯
+```
+
+That is the last request plus its answer (from the server's token counts;
+`~` marks an estimate for servers that don't send them), and the model's
+limit. The limit isn't part of the OpenAI API, so inputoutput asks the
+server the ways common servers answer: Ollama (the loaded model's real
+context size), llama.cpp, vLLM, LM Studio, OpenRouter and others. If the
+server doesn't say (OpenAI, for example), only the count is shown; set
+`"context_window"` for the model to add the limit. When a conversation
+passes 80 % and 95 % of the limit, you get a warning:
+
+```
+! This conversation uses 27k of 32k tokens. /compact makes room.
+```
 
 `/compact` makes room: the model summarises the conversation so far, and
 the summary replaces everything except your last 2 messages and their

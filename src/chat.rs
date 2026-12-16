@@ -55,6 +55,14 @@ pub struct Session {
     no_tools: std::collections::HashSet<String>,
     /// Numbers about the last complete reply (`/stats`).
     last_stats: Option<Stats>,
+    /// How full the context is: tokens of the last request and its reply,
+    /// and whether that's an estimate (no counts from the server, or after
+    /// `/compact`).
+    context: Option<(u64, bool)>,
+    /// Context limits found out per model (by name) this session.
+    limits: std::collections::HashMap<String, Option<u64>>,
+    /// The highest warning shown for this conversation (80, 95 or 100 %).
+    warned: u8,
 }
 
 /// Numbers about a reply, for `/stats`.
@@ -143,6 +151,13 @@ impl Session {
         self.last_sent = None;
         self.typed = None;
         self.last_typed = None;
+        self.context = None;
+        self.warned = 0;
+    }
+
+    /// How full the context is (tokens, estimated?), once known.
+    pub fn context(&self) -> Option<(u64, bool)> {
+        self.context
     }
 
     /// Where the part `/compact` keeps starts: the last
@@ -172,6 +187,9 @@ impl Session {
         let kept = self.history.split_off(split);
         self.history = summary_exchange(summary, model).to_vec();
         self.history.extend(kept);
+        // Until the next reply brings real numbers.
+        self.context = Some((estimate_tokens(&self.history) as u64, true));
+        self.warned = 0;
         // /retry still works if the last turn was kept.
         self.last_sent = self.last_sent.take().and_then(|(text, start)| {
             let start = start.filter(|s| *s >= split)?;
@@ -240,6 +258,7 @@ impl Session {
         let mut partial = String::new();
         let mut round = 0;
         let mut stats = Stats::default();
+        let mut last_usage = None;
         self.last_stats = None;
         let outcome = loop {
             let offered = if round + 1 < MAX_TOOL_ROUNDS && !self.no_tools.contains(&model.name) {
@@ -278,6 +297,7 @@ impl Session {
                 Some(Err(e)) => break Some(Err(e)),
                 Some(Ok(answer)) => {
                     stats.add(&answer, written);
+                    last_usage = answer.usage;
                     if answer.tool_calls.is_empty() {
                         break Some(Ok(answer.text));
                     }
@@ -298,8 +318,24 @@ impl Session {
                 }
             }
         };
-        if let Some(Ok(_)) = outcome {
+        if let Some(Ok(reply)) = &outcome {
             self.last_stats = Some(stats);
+            // The last request plus its reply is what the next one starts
+            // with.
+            self.context = match last_usage {
+                Some(crate::client::Usage {
+                    prompt_tokens: Some(read),
+                    completion_tokens: Some(written),
+                }) => Some((read + written, false)),
+                _ => {
+                    let system = model.system_prompt.as_deref().unwrap_or("").chars().count();
+                    let history = estimate_tokens(&self.history) + system.div_ceil(4);
+                    Some((
+                        history as u64 + reply.chars().count().div_ceil(4) as u64,
+                        true,
+                    ))
+                }
+            };
         }
         let (reply, kept) = match outcome {
             Some(Ok(reply)) => {
@@ -698,11 +734,49 @@ const FORMAT: Toggle = Toggle {
     set: |c, v| c.format_replies = Some(v),
 };
 
-pub fn prompt(model: Option<&ModelConfig>) -> String {
-    match model {
-        Some(m) => format!("[{}] ❯ ", m.name),
-        None => "[no model] ❯ ".to_string(),
+/// The prompt: `[local] ❯ `, or with how full the context is,
+/// `[local · 3.2k/32k] ❯ `.
+pub fn prompt(model: Option<&ModelConfig>, context: Option<&str>) -> String {
+    let name = model.map_or("no model", |m| m.name.as_str());
+    match context {
+        Some(context) => format!("[{name} · {context}] ❯ "),
+        None => format!("[{name}] ❯ "),
     }
+}
+
+/// `3.2k/32k`, `~3.2k` (estimated, no known limit).
+fn context_label((used, estimated): (u64, bool), limit: Option<u64>) -> String {
+    let about = if estimated { "~" } else { "" };
+    let used = short_count(used as usize);
+    match limit {
+        Some(limit) => format!("{about}{used}/{}", short_count(limit as usize)),
+        None => format!("{about}{used}"),
+    }
+}
+
+/// A warning when the context passes 80, 95 or 100 % of `limit` (each
+/// once per conversation); `warned` is the highest level shown so far.
+fn context_warning(used: u64, limit: u64, warned: &mut u8) -> Option<String> {
+    let percent = used.saturating_mul(100) / limit.max(1);
+    let level = match percent {
+        100.. => 100,
+        95.. => 95,
+        80.. => 80,
+        _ => 0,
+    };
+    if level <= *warned {
+        return None;
+    }
+    *warned = level;
+    let (used, limit) = (short_count(used as usize), short_count(limit as usize));
+    Some(if level == 100 {
+        format!(
+            "This conversation uses {used} tokens, more than the model's {limit}: the server \
+             may drop the oldest messages. /compact makes room."
+        )
+    } else {
+        format!("This conversation uses {used} of {limit} tokens. /compact makes room.")
+    })
 }
 
 pub struct Repl<'a> {
@@ -734,17 +808,27 @@ impl Repl<'_> {
         }
         loop {
             input.set_model_names(&names(&self.config));
-            let text = match input.read(&prompt(self.config.active()), &mut out)? {
-                Input::Text(text) => text,
-                Input::Interrupted => continue,
-                Input::Eof => return Ok(()),
-                Input::ChooseModel => {
-                    // The text typed so far waits in the editor.
-                    writeln!(out)?;
-                    self.wizard(&mut out, Self::choose_model, None)?;
-                    continue;
-                }
-            };
+            // How full the context is, in a terminal (piped output stays
+            // as it is).
+            let context = session.context().filter(|_| self.interactive).map(|c| {
+                let limit = self.config.active().and_then(|m| {
+                    m.context_window
+                        .or_else(|| session.limits.get(&m.name).copied().flatten())
+                });
+                context_label(c, limit)
+            });
+            let text =
+                match input.read(&prompt(self.config.active(), context.as_deref()), &mut out)? {
+                    Input::Text(text) => text,
+                    Input::Interrupted => continue,
+                    Input::Eof => return Ok(()),
+                    Input::ChooseModel => {
+                        // The text typed so far waits in the editor.
+                        writeln!(out)?;
+                        self.wizard(&mut out, Self::choose_model, None)?;
+                        continue;
+                    }
+                };
             let text = text.trim();
             if text.is_empty() {
                 continue;
@@ -873,11 +957,35 @@ impl Repl<'_> {
                     let dim = console::Style::new().dim().force_styling(self.color);
                     writeln!(out, "{}", dim.apply_to(stats.line()))?;
                 }
+                if let Some(warning) = self.context_warning(session) {
+                    let yellow = console::Style::new().yellow().force_styling(self.color);
+                    writeln!(out, "{}", yellow.apply_to(format!("! {warning}")))?;
+                }
                 writeln!(out)
             }
             Ok(Reply::Cancelled(_)) => writeln!(out, "[reply stopped]\n"),
             Err(e) => writeln!(out, "error: {e}\n"),
         }
+    }
+
+    /// After a reply in a terminal: find out the active model's context
+    /// limit (once per model and session; the server has it loaded now),
+    /// and warn if the conversation gets close to it.
+    fn context_warning(&self, session: &mut Session) -> Option<String> {
+        if !self.interactive {
+            return None;
+        }
+        let model = self.config.active()?;
+        let limit = match model.context_window {
+            Some(limit) => Some(limit),
+            None => *session.limits.entry(model.name.clone()).or_insert_with(|| {
+                let key = model.api_key();
+                self.rt
+                    .block_on(self.client.context_window(model, key.as_deref()))
+            }),
+        }?;
+        let (used, _) = session.context()?;
+        context_warning(used, limit, &mut session.warned)
     }
 
     /// Models exist but none is active: let the user pick one.
@@ -1986,6 +2094,7 @@ mod tests {
             system_prompt: None,
             share_profile: None,
             tools: None,
+            context_window: None,
         }
     }
 
@@ -2169,6 +2278,65 @@ mod tests {
         let sent = bodies(server.received_requests().await.unwrap());
         assert_eq!(sent.len(), MAX_TOOL_ROUNDS);
         assert!(sent.last().unwrap().get("tools").is_none());
+    }
+
+    #[test]
+    fn context_in_the_prompt() {
+        let m = model("http://x/v1");
+        assert_eq!(prompt(Some(&m), None), "[mock] ❯ ");
+        assert_eq!(prompt(Some(&m), Some("3.2k/32k")), "[mock · 3.2k/32k] ❯ ");
+        assert_eq!(prompt(None, None), "[no model] ❯ ");
+        assert_eq!(context_label((3200, false), Some(32768)), "3.2k/32k");
+        assert_eq!(context_label((950, true), None), "~950");
+    }
+
+    #[test]
+    fn context_warnings_once_per_level() {
+        let mut warned = 0;
+        assert_eq!(context_warning(25_000, 32_000, &mut warned), None);
+        assert_eq!(
+            context_warning(27_000, 32_000, &mut warned).as_deref(),
+            Some("This conversation uses 27k of 32k tokens. /compact makes room.")
+        );
+        assert_eq!(
+            context_warning(28_000, 32_000, &mut warned),
+            None,
+            "said already"
+        );
+        assert!(
+            context_warning(31_000, 32_000, &mut warned).is_some(),
+            "95 %"
+        );
+        let full = context_warning(33_000, 32_000, &mut warned).unwrap();
+        assert!(full.contains("may drop the oldest messages"), "{full}");
+        assert_eq!(warned, 100);
+    }
+
+    #[tokio::test]
+    async fn context_size_comes_from_the_server_or_an_estimate() {
+        let client = Client::new().unwrap();
+        // With counts: read + written.
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":34}}\n\n";
+        let url = streaming_server(vec![
+            (Duration::ZERO, delta_event("hi")),
+            (Duration::ZERO, usage.into()),
+            (Duration::ZERO, DONE_EVENT.into()),
+        ])
+        .await;
+        let mut s = Session::new();
+        assert_eq!(s.context(), None);
+        send(&mut s, &client, &model(&url), "q").await.unwrap();
+        assert_eq!(s.context(), Some((1234, false)));
+        s.clear();
+        assert_eq!(s.context(), None);
+
+        // Without counts: an estimate.
+        let server = echo_server().await;
+        send(&mut s, &client, &model(&server.uri()), &"x".repeat(400))
+            .await
+            .unwrap();
+        let (tokens, estimated) = s.context().unwrap();
+        assert!(estimated && (100..110).contains(&tokens), "{tokens}");
     }
 
     #[test]

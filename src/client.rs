@@ -15,6 +15,8 @@ use crate::think::{Delta, Splitter};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Max time without receiving data from the server.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Asking a server for a model's context size is optional too.
+const CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Listing models is optional, so the wizard shouldn't wait long for it.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("inputoutput/", env!("CARGO_PKG_VERSION"));
@@ -402,6 +404,91 @@ impl Client {
         })
     }
 
+    /// How many tokens `model` can take in, as far as the server says.
+    /// The OpenAI API has no field for it, so this tries what common
+    /// servers offer, in turn (each briefly; `None` if none answers):
+    /// - the model list (`{base_url}/models`): `max_model_len` (vLLM),
+    ///   `context_length` (OpenRouter), `context_window` (Groq and others)
+    /// - llama.cpp: `/props` → `n_ctx`
+    /// - Ollama: `/api/ps` → the loaded model's `context_length` (its real
+    ///   `num_ctx`, often smaller than what the model could do)
+    /// - LM Studio: `/api/v0/models` → `loaded_context_length`
+    pub async fn context_window(&self, model: &ModelConfig, api_key: Option<&str>) -> Option<u64> {
+        let id = model.model.as_str();
+        let base = model.base_url.trim().trim_end_matches('/');
+        // The server's root: Ollama's and LM Studio's own APIs sit there.
+        let root = base.strip_suffix("/v1").unwrap_or(base);
+        let get = |url: String| async move {
+            let mut request = self.http.get(url).timeout(CONTEXT_TIMEOUT);
+            if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+                request = request.bearer_auth(key);
+            }
+            let response = request.send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            response.json::<serde_json::Value>().await.ok()
+        };
+        let number = |v: Option<&serde_json::Value>| {
+            v.and_then(serde_json::Value::as_u64).filter(|n| *n > 0)
+        };
+        // An entry of a model list that is `id`: ignoring case, and with
+        // Ollama's default tag ("gemma3" is "gemma3:latest").
+        let plain = |name: &str| {
+            let name = name.to_lowercase();
+            name.strip_suffix(":latest")
+                .map(str::to_string)
+                .unwrap_or(name)
+        };
+        let same = |entry: &serde_json::Value, keys: &[&str]| {
+            keys.iter().any(|k| {
+                entry
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|name| plain(name) == plain(id))
+            })
+        };
+
+        if let Some(list) = get(format!("{base}/models")).await
+            && let Some(entry) = list["data"]
+                .as_array()
+                .and_then(|d| d.iter().find(|e| same(e, &["id"])))
+        {
+            for key in ["max_model_len", "context_length", "context_window"] {
+                if let Some(n) = number(entry.get(key)) {
+                    return Some(n);
+                }
+            }
+        }
+        if let Some(props) = get(format!("{root}/props")).await
+            && let Some(n) = number(props.pointer("/default_generation_settings/n_ctx"))
+                .or_else(|| number(props.get("n_ctx")))
+        {
+            return Some(n);
+        }
+        if let Some(ps) = get(format!("{root}/api/ps")).await
+            && let Some(loaded) = ps["models"].as_array()
+            // The model by name; or, if only one is loaded, that one: it
+            // just answered (Ollama loads the model a request names).
+            && let Some(entry) = loaded
+                .iter()
+                .find(|e| same(e, &["name", "model"]))
+                .or_else(|| (loaded.len() == 1).then(|| &loaded[0]))
+            && let Some(n) = number(entry.get("context_length"))
+        {
+            return Some(n);
+        }
+        if let Some(list) = get(format!("{root}/api/v0/models")).await
+            && let Some(entry) = list["data"]
+                .as_array()
+                .and_then(|d| d.iter().find(|e| same(e, &["id"])))
+        {
+            return number(entry.get("loaded_context_length"))
+                .or_else(|| number(entry.get("max_context_length")));
+        }
+        None
+    }
+
     /// The model IDs the server offers (`GET {base_url}/models`), sorted.
     /// Gives up after [`LIST_TIMEOUT`] (or the read timeout, if shorter),
     /// since this is only a convenience.
@@ -740,6 +827,7 @@ mod tests {
             system_prompt: None,
             share_profile: None,
             tools: None,
+            context_window: None,
         }
     }
 
@@ -1095,6 +1183,91 @@ mod tests {
             })
             .collect();
         assert_eq!(asked, [true, false, false]);
+    }
+
+    /// A server answering `GET path` with `body`; the model's base URL
+    /// is `{server}/v1`.
+    async fn context_server(routes: &[(&str, Value)]) -> (MockServer, ModelConfig) {
+        let server = MockServer::start().await;
+        for (p, body) in routes {
+            Mock::given(method("GET"))
+                .and(path(*p))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+        }
+        let mut m = model(&format!("{}/v1", server.uri()));
+        m.model = "gemma3".into();
+        (server, m)
+    }
+
+    #[tokio::test]
+    async fn finds_the_context_window_on_common_servers() {
+        let client = Client::new().unwrap();
+        let ask = |m: ModelConfig| {
+            let client = &client;
+            async move { client.context_window(&m, None).await }
+        };
+        // vLLM, OpenRouter, Groq: in the model list.
+        for key in ["max_model_len", "context_length", "context_window"] {
+            let list = json!({"data": [{"id": "other", key: 1}, {"id": "gemma3", key: 32768}]});
+            let (_s, m) = context_server(&[("/v1/models", list)]).await;
+            assert_eq!(ask(m).await, Some(32768), "{key}");
+        }
+        // llama.cpp: /props (the list has no size).
+        let (_s, m) = context_server(&[
+            ("/v1/models", json!({"data": [{"id": "gemma3"}]})),
+            (
+                "/props",
+                json!({"default_generation_settings": {"n_ctx": 8192}}),
+            ),
+        ])
+        .await;
+        assert_eq!(ask(m).await, Some(8192));
+        // Ollama: the loaded model in /api/ps ("gemma3" is "gemma3:latest").
+        let (_s, m) = context_server(&[(
+            "/api/ps",
+            json!({"models": [{"name": "gemma3:latest", "model": "gemma3:latest", "context_length": 4096}]}),
+        )])
+        .await;
+        assert_eq!(ask(m).await, Some(4096));
+        // LM Studio.
+        let (_s, m) = context_server(&[(
+            "/api/v0/models",
+            json!({"data": [{"id": "gemma3", "loaded_context_length": 16384, "max_context_length": 131072}]}),
+        )])
+        .await;
+        assert_eq!(ask(m).await, Some(16384));
+        // Nothing known (OpenAI): no limit.
+        let (_s, m) = context_server(&[("/v1/models", json!({"data": [{"id": "gemma3"}]}))]).await;
+        assert_eq!(ask(m).await, None);
+        // Server down: no limit, quickly.
+        let mut down = model("http://127.0.0.1:9/v1");
+        down.model = "gemma3".into();
+        assert_eq!(ask(down).await, None);
+    }
+
+    #[tokio::test]
+    async fn finds_the_context_window_on_a_real_ollama() {
+        // As reported by the user's Ollama 0.40.22.
+        let ps = json!({"models":[{"name":"qwen4:latest","model":"qwen4:latest","size":24706478280_u64,
+            "digest":"8669a5d1","details":{"parent_model":"","format":"safetensors","family":"",
+            "families":null,"parameter_size":"","quantization_level":""},
+            "expires_at":"2026-12-16T13:25:20.993149+01:00","size_vram":24706478280_u64,
+            "context_length":262144,"runner":"mlx"}]});
+        let list = json!({"object":"list","data":[{"id":"qwen4:latest","object":"model",
+            "created":1781600000,"owned_by":"library"}]});
+        // Ignoring case; and the only loaded model even by another name.
+        for id in ["qwen4", "qwen4:latest", "Qwen4", "qwen4:27b-mlx"] {
+            let (_s, mut m) =
+                context_server(&[("/v1/models", list.clone()), ("/api/ps", ps.clone())]).await;
+            m.model = id.into();
+            assert_eq!(
+                Client::new().unwrap().context_window(&m, None).await,
+                Some(262144),
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]

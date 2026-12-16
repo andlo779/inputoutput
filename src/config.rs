@@ -122,6 +122,10 @@ pub struct ModelConfig {
     /// Offer tools (e.g. the date) to this model; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<bool>,
+    /// How many tokens the model can take in. `None`: asked from the
+    /// server, if it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 impl ModelConfig {
@@ -307,6 +311,9 @@ impl Config {
                 && !(0.0..=2.0).contains(&t)
             {
                 problems.push(format!("{label}: \"temperature\" must be between 0 and 2"));
+            }
+            if m.context_window == Some(0) {
+                problems.push(format!("{label}: \"context_window\" must be more than 0"));
             }
         }
         if let Some(size) = self.history_size
@@ -629,6 +636,11 @@ fn model_fields(m: &ModelConfig) -> Vec<(&'static str, Option<jsonc_parser::cst:
         ("system_prompt", s(&m.system_prompt)),
         ("share_profile", m.share_profile.map(CstInputValue::Bool)),
         ("tools", m.tools.map(CstInputValue::Bool)),
+        (
+            "context_window",
+            m.context_window
+                .map(|n| CstInputValue::Number(n.to_string())),
+        ),
     ]
 }
 
@@ -682,6 +694,7 @@ mod tests {
             system_prompt: None,
             share_profile: None,
             tools: None,
+            context_window: None,
         }
     }
 
@@ -939,6 +952,16 @@ mod tests {
     }
 
     #[test]
+    fn context_window_must_be_positive() {
+        let cfg = parse(r#"{"models": [{"name": "a", "base_url": "http://h/v1", "model": "m", "context_window": 0}]}"#).unwrap();
+        assert_eq!(cfg.problems().len(), 1);
+        assert!(cfg.problems()[0].contains("\"context_window\" must be more than 0"));
+        let cfg = parse(r#"{"models": [{"name": "a", "base_url": "http://h/v1", "model": "m", "context_window": 32768}]}"#).unwrap();
+        assert_eq!(cfg.models[0].context_window, Some(32768));
+        assert!(cfg.problems().is_empty());
+    }
+
+    #[test]
     fn history_size_has_a_default_and_limits() {
         assert_eq!(parse("{}").unwrap().history_size(), 1000);
         assert_eq!(
@@ -1073,6 +1096,7 @@ mod tests {
             system_prompt: Some("Answer briefly.".into()),
             share_profile: None,
             tools: None,
+            context_window: None,
         }
     }
 

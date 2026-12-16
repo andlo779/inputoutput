@@ -72,6 +72,7 @@ pub fn ask_model_sharing(
         system_prompt: None,
         share_profile: None,
         tools: None,
+        context_window: None,
     });
 
     // Name
@@ -781,6 +782,7 @@ mod tests {
             system_prompt: Some("Be kind.".into()),
             share_profile: None,
             tools: None,
+            context_window: None,
         }
     }
 
@@ -810,6 +812,7 @@ mod tests {
                 system_prompt: None,
                 share_profile: None,
                 tools: None,
+                context_window: None,
             }
         );
         assert!(
