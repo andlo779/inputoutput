@@ -141,8 +141,17 @@ the Homebrew tap once `--version` exists.
       (`src/think.rs`); the thinking is never kept in the history, copied
       or printed in one-shot mode. Not handled: output with only a closing
       `</think>` (template put the opening tag in the prompt).
-- [ ] `/save [file]`: write the conversation to a Markdown file (opt-in; history
-      stays session-only otherwise).
+- [x] `/save [file]`: the conversation as Markdown (`src/save.rs`). No
+      name: `$XDG_DATA_HOME/inputoutput/conversations/` (default
+      `~/.local/share/...`, also on macOS, like the config's `~/.config`;
+      chosen by the user to follow the XDG standard), named
+      `YYYY-MM-DD-HHMM-<first words>.md`, `-2` if taken. With a name:
+      relative to the current folder, `~/` expanded; a folder gets a
+      generated name. Existing files: asks (terminal) or refuses (piped).
+      Saves messages as typed (`Message::typed`, without `@` file contents)
+      and each answer's model (`Message::model`); neither is sent. Local
+      time via the `jiff` crate (also useful for the date tool). Possible
+      later: `/load` to continue a saved conversation.
 - [x] Homebrew tap: repo `andlo779/homebrew-tap` (one tap for all tools)
       with `Formula/inputoutput.rb` using the release binaries
       (`brew install andlo779/tap/inputoutput`, macOS and Linux). Tested by
