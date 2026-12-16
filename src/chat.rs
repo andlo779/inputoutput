@@ -247,6 +247,8 @@ pub enum Command {
     Copy(Option<String>),
     /// Show or hide the thinking of reasoning models; `on` / `off`.
     Thinking(Option<String>),
+    /// Turn Markdown formatting of replies on or off.
+    Format(Option<String>),
     /// Optional model name given after the command.
     EditModel(Option<String>),
     RemoveModel(Option<String>),
@@ -275,6 +277,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "copy" => Command::Copy(arg),
         "retry" => Command::Retry,
         "thinking" => Command::Thinking(arg),
+        "format" => Command::Format(arg),
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
         _ => Command::Unknown(line.to_string()),
@@ -331,6 +334,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/format",
+        description: "turn formatting of replies on or off",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/clear",
         description: "start a new conversation",
         takes_model: false,
@@ -354,6 +362,7 @@ Commands:
   /retry                send the last message again (to the current model)
   /copy [code]          copy the last reply (or its last code block)
   /thinking [on|off]    show or hide the thinking of reasoning models
+  /format [on|off]      turn formatting of replies (Markdown) on or off
   /add-model            add a model connection (wizard)
   /edit-model [name]    change a model connection
   /remove-model [name]  remove a model connection
@@ -373,6 +382,37 @@ Keys:
   Tab                   complete commands, model names and @paths
   Up / Down             move between lines, recall earlier inputs
   Ctrl+C                stop the current reply / clear the input / cancel a wizard";
+
+/// An on/off setting with a command, saved in the config.
+struct Toggle {
+    command: &'static str,
+    /// The config key.
+    key: &'static str,
+    /// What it is about, for messages: "{subject} is {state}."
+    subject: &'static str,
+    /// How "on" and "off" read in messages.
+    states: (&'static str, &'static str),
+    get: fn(&Config) -> bool,
+    set: fn(&mut Config, bool),
+}
+
+const THINKING: Toggle = Toggle {
+    command: "/thinking",
+    key: "show_thinking",
+    subject: "The thinking of reasoning models",
+    states: ("shown", "hidden"),
+    get: Config::show_thinking,
+    set: |c, v| c.show_thinking = Some(v),
+};
+
+const FORMAT: Toggle = Toggle {
+    command: "/format",
+    key: "format_replies",
+    subject: "Formatting of replies",
+    states: ("on", "off"),
+    get: Config::format_replies,
+    set: |c, v| c.format_replies = Some(v),
+};
 
 pub fn prompt(model: Option<&ModelConfig>) -> String {
     match model {
@@ -427,7 +467,10 @@ impl Repl<'_> {
                 Some(Command::Models) => self.list_models(&mut out)?,
                 Some(Command::Retry) => self.retry(&mut session, &mut out)?,
                 Some(Command::Copy(what)) => self.copy(&session, what.as_deref(), &mut out)?,
-                Some(Command::Thinking(what)) => self.thinking(what.as_deref(), &mut out)?,
+                Some(Command::Thinking(what)) => {
+                    self.toggle(&THINKING, what.as_deref(), &mut out)?
+                }
+                Some(Command::Format(what)) => self.toggle(&FORMAT, what.as_deref(), &mut out)?,
                 Some(Command::EditModel(name)) => self.wizard(&mut out, Self::edit_model, name)?,
                 Some(Command::RemoveModel(name)) => {
                     self.wizard(&mut out, Self::remove_model, name)?
@@ -481,7 +524,7 @@ impl Repl<'_> {
         // size (needed to redraw a finished line).
         let screen = console::Term::stdout()
             .size_checked()
-            .filter(|_| self.interactive && self.color)
+            .filter(|_| self.interactive && self.color && self.config.format_replies())
             .map(|(rows, cols)| (usize::from(rows), usize::from(cols)));
         let mut view = ReplyView::new(
             self.interactive,
@@ -584,18 +627,30 @@ impl Repl<'_> {
         )
     }
 
-    /// Show whether the thinking is shown, or switch it and save that.
-    fn thinking(&mut self, what: Option<&str>, out: &mut impl Write) -> io::Result<()> {
-        let show = match what {
+    /// Show an on/off setting, or switch it and save that.
+    fn toggle(
+        &mut self,
+        toggle: &Toggle,
+        what: Option<&str>,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let Toggle {
+            command,
+            key,
+            subject,
+            states: (on, off),
+            ..
+        } = *toggle;
+        let value = match what {
             None => {
-                let (now, other) = if self.config.show_thinking() {
-                    ("shown", "off")
+                let (now, other) = if (toggle.get)(&self.config) {
+                    (on, "off")
                 } else {
-                    ("hidden", "on")
+                    (off, "on")
                 };
                 return writeln!(
                     out,
-                    "The thinking of reasoning models is {now}. Change it with /thinking {other}.\n"
+                    "{subject} is {now}. Change it with {command} {other}.\n"
                 );
             }
             Some("on") => true,
@@ -603,19 +658,19 @@ impl Repl<'_> {
             Some(other) => {
                 return writeln!(
                     out,
-                    "Unknown /thinking option \"{other}\". Use on or off.\n"
+                    "Unknown {command} option \"{other}\". Use on or off.\n"
                 );
             }
         };
-        match config::save_edits(&self.config_path, &[Edit::ShowThinking(show)]) {
+        match config::save_edits(&self.config_path, &[Edit::SetFlag(key, value)]) {
             Ok(_) => {
                 // Only this setting: the rest of the config in memory (e.g.
                 // a model chosen with -m) stays as it is.
-                self.config.show_thinking = Some(show);
-                let now = if show { "shown" } else { "hidden" };
+                (toggle.set)(&mut self.config, value);
+                let now = if value { on } else { off };
                 writeln!(
                     out,
-                    "The thinking of reasoning models is now {now}. Saved to {}.\n",
+                    "{subject} is now {now}. Saved to {}.\n",
                     self.config_path.display()
                 )
             }
@@ -973,6 +1028,9 @@ struct ReplyView {
     screen: (usize, usize),
     /// The answer's current line as printed so far (raw).
     line: String,
+    /// Screen rows of finished lines the renderer holds back (table rows,
+    /// still raw), to be replaced together later.
+    held_rows: usize,
 }
 
 #[derive(PartialEq)]
@@ -991,7 +1049,8 @@ impl ReplyView {
         screen: Option<(usize, usize)>,
     ) -> Self {
         Self {
-            markdown: screen.map(|_| markdown::Renderer::new()),
+            markdown: screen.map(|(_, cols)| markdown::Renderer::new(cols)),
+            held_rows: 0,
             screen: screen.unwrap_or((0, 0)),
             line: String::new(),
             indicator,
@@ -1047,7 +1106,7 @@ impl ReplyView {
     /// The reply is over (complete, stopped or failed): end the last line.
     fn end(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.clear_indicator(out)?;
-        self.format_line(out)?;
+        self.format_line(out, true)?;
         if self.phase == Phase::Thinking && self.wrote_thinking {
             writeln!(out)?;
         }
@@ -1061,7 +1120,7 @@ impl ReplyView {
     fn answer_text(&mut self, text: &str, out: &mut impl Write) -> io::Result<()> {
         for (i, part) in text.split('\n').enumerate() {
             if i > 0 {
-                self.format_line(out)?;
+                self.format_line(out, false)?;
                 writeln!(out)?;
             }
             if !part.is_empty() {
@@ -1075,28 +1134,47 @@ impl ReplyView {
     }
 
     /// Replace the current line (printed raw, maybe wrapped over several
-    /// rows) by its formatted form. The cursor is at the end of the line.
-    fn format_line(&mut self, out: &mut impl Write) -> io::Result<()> {
+    /// rows), and any held lines above it, by their formatted form. The
+    /// cursor is at the end of the line. `at_end`: the reply is over.
+    fn format_line(&mut self, out: &mut impl Write, at_end: bool) -> io::Result<()> {
         let Some(renderer) = self.markdown.as_mut() else {
             return Ok(());
         };
         let raw = std::mem::take(&mut self.line);
+        let (rows, cols) = self.screen;
+        // Rows of this line above the cursor's row.
+        let rows_up = console::measure_text_width(&raw).saturating_sub(1) / cols.max(1);
         // Also for unchanged lines: the renderer tracks code blocks.
-        let formatted = renderer.line(&raw);
-        if formatted == raw {
+        let mut text = if at_end {
+            renderer.finish(&raw)
+        } else {
+            match renderer.line(&raw) {
+                markdown::Step::Show(text) => text,
+                markdown::Step::Hold => {
+                    self.held_rows += rows_up + 1;
+                    return Ok(());
+                }
+            }
+        };
+        let held = std::mem::take(&mut self.held_rows);
+        if held == 0 && text == raw {
             return Ok(());
         }
-        let (rows, cols) = self.screen;
-        let rows_up = console::measure_text_width(&raw).saturating_sub(1) / cols.max(1);
+        // At the end, the cursor may be on an empty line below held rows;
+        // the text then needs its own newline.
+        if at_end && raw.is_empty() && held > 0 {
+            text.push('\n');
+        }
+        let up = held + rows_up;
         // Rows that scrolled off the screen can't be redrawn.
-        if rows_up + 1 >= rows {
+        if up + 1 >= rows {
             return Ok(());
         }
         write!(out, "\r")?;
-        if rows_up > 0 {
-            write!(out, "\x1b[{rows_up}A")?;
+        if up > 0 {
+            write!(out, "\x1b[{up}A")?;
         }
-        write!(out, "\x1b[J{formatted}")
+        write!(out, "\x1b[J{text}")
     }
 
     fn clear_indicator(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -2141,6 +2219,41 @@ mod tests {
     }
 
     #[test]
+    fn tables_are_redrawn_when_complete() {
+        use Delta::Text;
+        let mut v = ReplyView::new(false, false, true, Some((20, 40)));
+        let mut out = Vec::new();
+        for d in [Text("| a | b |\n|---|---|\n| 1 | 2 |\n"), Text("done")] {
+            v.delta(d, &mut out).unwrap();
+        }
+        v.end(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        // Three raw rows, then up 3 rows, clear, the table and "done".
+        assert!(
+            out.starts_with("| a | b |\n|---|---|\n| 1 | 2 |\ndone\r\x1b[3A\x1b[J\x1b[2m╭"),
+            "{out:?}"
+        );
+        assert!(out.ends_with("\ndone\n"), "{out:?}");
+        assert_eq!(
+            console::strip_ansi_codes(&out).matches(" │ ").count(),
+            2,
+            "one between the columns of each row (header and one row)"
+        );
+    }
+
+    #[test]
+    fn table_at_the_very_end_gets_a_newline() {
+        let mut v = ReplyView::new(false, false, true, Some((20, 40)));
+        let mut out = Vec::new();
+        v.delta(Delta::Text("| a |\n|---|\n| 1 |\n"), &mut out)
+            .unwrap();
+        v.end(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("\r\x1b[3A\x1b[J"), "{out:?}");
+        assert!(out.ends_with("╯\x1b[22m\n"), "{out:?}");
+    }
+
+    #[test]
     fn lines_taller_than_the_screen_stay_raw() {
         let mut v = ReplyView::new(false, false, true, Some((3, 10)));
         let mut out = Vec::new();
@@ -2148,6 +2261,23 @@ mod tests {
         v.delta(Delta::Text(&long), &mut out).unwrap();
         v.end(&mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!("{long}\n"));
+    }
+
+    #[test]
+    fn format_command_saves_the_choice() {
+        let fx = Fixture::new(r#"{"active_model": "", "models": []}"#);
+        let out = fx.run_plain("/format\n/format off\n/format\n");
+        assert!(
+            out.contains("Formatting of replies is on. Change it with /format off."),
+            "{out}"
+        );
+        assert!(
+            out.contains("Formatting of replies is now off. Saved to"),
+            "{out}"
+        );
+        assert!(out.contains("is off. Change it with /format on."), "{out}");
+        assert_eq!(fx.config().format_replies, Some(false));
+        assert_eq!(fx.config().show_thinking, None, "other settings untouched");
     }
 
     #[test]

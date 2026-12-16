@@ -74,6 +74,9 @@ pub struct Config {
     /// Show the thinking of reasoning models; `None` means no.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_thinking: Option<bool>,
+    /// Format Markdown in replies; `None` means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_replies: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,6 +101,11 @@ impl Config {
     /// Whether to show the thinking of reasoning models (default: no).
     pub fn show_thinking(&self) -> bool {
         self.show_thinking.unwrap_or(false)
+    }
+
+    /// Whether to format Markdown in replies (default: yes).
+    pub fn format_replies(&self) -> bool {
+        self.format_replies.unwrap_or(true)
     }
 
     /// The active model entry, if `active_model` matches a configured model.
@@ -284,8 +292,8 @@ pub enum Edit<'a> {
     },
     /// Remove the entry named `name`.
     RemoveModel(&'a str),
-    /// Set `show_thinking`.
-    ShowThinking(bool),
+    /// Set a top-level on/off setting, e.g. `show_thinking`.
+    SetFlag(&'a str, bool),
 }
 
 /// Apply `edits` to the file at `path` and return the new config.
@@ -378,8 +386,8 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
                 }
             }
             Edit::RemoveModel(name) => find(name)?.remove(),
-            Edit::ShowThinking(show) => match obj.get("show_thinking") {
-                Some(prop) => prop.set_value(CstInputValue::Bool(show)),
+            Edit::SetFlag(key, value) => match obj.get(key) {
+                Some(prop) => prop.set_value(CstInputValue::Bool(value)),
                 None => {
                     // Right after "active_model", where people look.
                     let at = obj
@@ -391,7 +399,7 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
                                 .is_some_and(|n| n == "active_model")
                         })
                         .map_or(0, |i| i + 1);
-                    obj.insert(at, "show_thinking", CstInputValue::Bool(show));
+                    obj.insert(at, key, CstInputValue::Bool(value));
                 }
             },
         }
@@ -599,19 +607,24 @@ mod tests {
 
     #[test]
     fn show_thinking_is_saved_next_to_active_model() {
-        let out = apply_edits(DEFAULT_TEMPLATE, &[Edit::ShowThinking(false)]).unwrap();
+        let out = apply_edits(DEFAULT_TEMPLATE, &[Edit::SetFlag("show_thinking", false)]).unwrap();
         assert!(
             out.contains("\"active_model\": \"gpt-4o-mini\",\n  \"show_thinking\": false,"),
             "{out}"
         );
         assert!(!parse(&out).unwrap().show_thinking());
-        let out = apply_edits(&out, &[Edit::ShowThinking(true)]).unwrap();
+        let out = apply_edits(&out, &[Edit::SetFlag("show_thinking", true)]).unwrap();
         assert_eq!(out.matches("show_thinking").count(), 1, "{out}");
         assert!(parse(&out).unwrap().show_thinking());
         // Without "active_model" it goes first.
-        let out = apply_edits("{\"models\": []}", &[Edit::ShowThinking(false)]).unwrap();
+        let out =
+            apply_edits("{\"models\": []}", &[Edit::SetFlag("show_thinking", false)]).unwrap();
         assert!(parse(&out).unwrap().show_thinking == Some(false), "{out}");
         assert!(!parse("{}").unwrap().show_thinking(), "hidden by default");
+        assert!(
+            parse("{}").unwrap().format_replies(),
+            "formatted by default"
+        );
     }
 
     #[test]

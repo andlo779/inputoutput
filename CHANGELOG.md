@@ -10,6 +10,10 @@ All notable changes to inputoutput. The format follows
 
 - Syntax colours in code blocks for about 220 languages. They use your
   terminal theme's colours, so they suit light and dark themes.
+- Tables in replies are shown with a border and aligned columns once they
+  are complete.
+- `/format off` turns formatting of replies off, `/format on` back on; the
+  choice is saved as `format_replies` in the config.
 
 ## [0.4.0] - 2026-12-16
 

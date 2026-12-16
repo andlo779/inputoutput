@@ -151,11 +151,12 @@ is created with permissions `0600`, because it can contain API keys.
 | `temperature` | no | 0 to 2. Lower is more focused, higher more varied. Left out = server default. |
 | `system_prompt` | no | Instructions sent before the conversation, e.g. the tone or language of the answers. |
 
-One setting sits next to `active_model` instead of in a model entry:
+Two settings sit next to `active_model` instead of in a model entry:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `show_thinking` | `false` | Show the thinking of reasoning models. `/thinking on` / `off` changes it. |
+| `format_replies` | `true` | Format Markdown in replies. `/format on` / `off` changes it. |
 
 Without any key, requests are sent without authentication, which is what
 local servers like Ollama expect.
@@ -183,8 +184,8 @@ the part that arrived stays in the conversation.
 
 Models answer in Markdown. The app shows it formatted: headings and
 `**bold**` in bold, `*italic*`, `~~strikethrough~~`, lists with `•`, quotes
-with a margin, `---` as a line, links as underlined text with the address
-after it, and code in colour. Code blocks keep their ``` fences (dimmed), so
+with a margin, `---` as a line, tables with a border and aligned columns, links as
+underlined text with the address after it, and code in colour. Code blocks keep their ``` fences (dimmed), so
 copying a block with the mouse gives valid Markdown.
 
 Code blocks that name their language (```` ```rust ````, ```` ```py ````,
@@ -195,9 +196,12 @@ About 220 languages are known (the set the `bat` tool uses); other code
 blocks are shown in a single colour.
 
 Each line appears as it streams in and is redrawn formatted once it is
-complete. Formatting is only used in an interactive terminal with colours:
+complete. Table rows appear as they arrive, and the whole table is redrawn
+with aligned columns when it ends (a table wider than the terminal keeps
+one row per line instead). Formatting is only used in an interactive terminal with colours:
 one-shot mode, piped output and `NO_COLOR=1` print the text exactly as the
-model wrote it, and `/copy` always copies that original text.
+model wrote it, and `/copy` always copies that original text. `/format off`
+turns formatting off (saved in the config), `/format on` back on.
 
 ### Sending files
 
@@ -227,6 +231,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/retry` | Send your last message again and replace the answer. Uses the current model, so `/model other` then `/retry` compares models. |
 | `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
 | `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
+| `/format [on\|off]` | Turn formatting of replies on or off (saved in the config). |
 | `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
 | `/edit-model [name]` | Change a model. |
 | `/remove-model [name]` | Remove a model. |
@@ -326,6 +331,26 @@ printf 'Name three prime numbers\nNow three more\n' | inputoutput
 
 `/model <name>` works in this mode. Commands that ask questions
 (`/add-model`, ...) need a terminal.
+
+## Terminal support
+
+inputoutput runs in any terminal on Linux and macOS. A few things depend on
+what the terminal supports:
+
+- **Colours** come from your terminal theme (its 16 colours), so they fit
+  light and dark themes. `NO_COLOR=1` turns them off.
+- **Symbols** like `╭─╮`, `│`, `•` and `❯` need a font with Unicode
+  box-drawing characters, which almost every monospace font has.
+- **Italic, strikethrough and dimmed text** show as plain text in
+  terminals that don't support them (Terminal.app, for example, has no
+  strikethrough). Inside tmux, italics need a `TERM` like `tmux-256color`.
+- **Redrawing formatted lines** relies on the app and the terminal agreeing
+  on how wide each character is. Some emoji are measured differently, and
+  resizing the window while a reply streams in can do the same; both may
+  leave a stray line on screen. `/format off` shows replies exactly as they
+  arrive.
+- **Shift+Enter** and **`/copy`** need terminal features described under
+  [Keys](#keys) and [Copying replies](#copying-replies).
 
 ## Troubleshooting
 
