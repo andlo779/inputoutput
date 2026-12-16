@@ -10,6 +10,11 @@ All notable changes to inputoutput. The format follows
 
 - Syntax colours in code blocks for about 220 languages. They use your
   terminal theme's colours, so they suit light and dark themes.
+- Your inputs are kept across sessions, like a shell's history: Up and
+  Ctrl+R find what you typed before. Stored in
+  `~/.local/state/inputoutput/history` (owner-only). `/history off` keeps
+  them for the session only, `/history clear` deletes them. The last 1000
+  inputs are kept; `history_size` in the config changes that.
 - Ctrl+X opens the model picker; the text you are typing stays in the
   input.
 - `/save` writes the conversation to a Markdown file, by default in

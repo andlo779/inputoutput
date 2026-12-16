@@ -273,6 +273,8 @@ pub enum Command {
     Format(Option<String>),
     /// Save the conversation; optional file name.
     Save(Option<String>),
+    /// Input history across sessions: `on`, `off` or `clear`.
+    History(Option<String>),
     /// Optional model name given after the command.
     EditModel(Option<String>),
     RemoveModel(Option<String>),
@@ -303,6 +305,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "thinking" => Command::Thinking(arg),
         "format" => Command::Format(arg),
         "save" => Command::Save(arg),
+        "history" => Command::History(arg),
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
         _ => Command::Unknown(line.to_string()),
@@ -359,6 +362,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/history",
+        description: "input history across sessions (on/off/clear)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/thinking",
         description: "show or hide the thinking of reasoning models (on/off)",
         takes_model: false,
@@ -392,6 +400,7 @@ Commands:
   /retry                send the last message again (to the current model)
   /copy [code]          copy the last reply (or its last code block)
   /save [file]          save the conversation as Markdown
+  /history [on|off|clear]  keep inputs across sessions, or delete them
   /thinking [on|off]    show or hide the thinking of reasoning models
   /format [on|off]      turn formatting of replies (Markdown) on or off
   /add-model            add a model connection (wizard)
@@ -413,6 +422,7 @@ Keys:
   Ctrl+X                choose the model (keeps what you typed)
   Tab                   complete commands, model names and @paths
   Up / Down             move between lines, recall earlier inputs
+  Ctrl+R                search earlier inputs
   Ctrl+C                stop the current reply / clear the input / cancel a wizard";
 
 /// An on/off setting with a command, saved in the config.
@@ -435,6 +445,15 @@ const THINKING: Toggle = Toggle {
     states: ("shown", "hidden"),
     get: Config::show_thinking,
     set: |c, v| c.show_thinking = Some(v),
+};
+
+const HISTORY: Toggle = Toggle {
+    command: "/history",
+    key: "save_input_history",
+    subject: "Input history across sessions",
+    states: ("on", "off"),
+    get: Config::save_input_history,
+    set: |c, v| c.save_input_history = Some(v),
 };
 
 const FORMAT: Toggle = Toggle {
@@ -510,6 +529,9 @@ impl Repl<'_> {
                 }
                 Some(Command::Format(what)) => self.toggle(&FORMAT, what.as_deref(), &mut out)?,
                 Some(Command::Save(file)) => self.save(&session, file.as_deref(), &mut out)?,
+                Some(Command::History(what)) => {
+                    self.history(what.as_deref(), &mut input, &mut out)?
+                }
                 Some(Command::EditModel(name)) => self.wizard(&mut out, Self::edit_model, name)?,
                 Some(Command::RemoveModel(name)) => {
                     self.wizard(&mut out, Self::remove_model, name)?
@@ -732,6 +754,53 @@ impl Repl<'_> {
                 )
             }
             Err(e) => writeln!(out, "error: could not save to {shown}: {e}\n"),
+        }
+    }
+
+    /// The input history across sessions: where it is, on/off (saved in
+    /// the config, applied right away), or clear it.
+    fn history(
+        &mut self,
+        what: Option<&str>,
+        input: &mut impl InputSource,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let file = crate::xdg::history_file();
+        let home = dirs::home_dir();
+        let shown = |f: &std::path::Path| save::shown(f, home.as_deref());
+        match what {
+            None => match (&file, self.config.save_input_history()) {
+                (Some(f), true) => writeln!(
+                    out,
+                    "Your inputs are kept across sessions in {}.\n\
+                     Turn that off with /history off; /history clear deletes them.\n",
+                    shown(f)
+                ),
+                _ => writeln!(
+                    out,
+                    "Your inputs are kept for this session only. Keep them across \
+                     sessions with /history on.\n"
+                ),
+            },
+            Some("clear") => match input.clear_history() {
+                Ok(()) => writeln!(out, "Deleted the input history.\n"),
+                Err(e) => writeln!(out, "error: could not delete the input history: {e}\n"),
+            },
+            Some(choice @ ("on" | "off")) => {
+                self.toggle(&HISTORY, Some(choice), out)?;
+                let keep = self.config.save_input_history();
+                if let Err(e) = input.set_history_file(keep.then_some(file).flatten()) {
+                    return writeln!(out, "error: could not use the history file: {e}\n");
+                }
+                if !keep {
+                    writeln!(out, "Inputs already stored stay until /history clear.\n")?;
+                }
+                Ok(())
+            }
+            Some(other) => writeln!(
+                out,
+                "Unknown /history option \"{other}\". Use on, off or clear.\n"
+            ),
         }
     }
 
@@ -2475,6 +2544,28 @@ mod tests {
         v.delta(Delta::Text(&long), &mut out).unwrap();
         v.end(&mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!("{long}\n"));
+    }
+
+    #[test]
+    fn history_command_saves_the_choice() {
+        let fx = Fixture::new(r#"{"active_model": "", "models": []}"#);
+        let out = fx.run_plain("/history\n/history off\n/history\n/history clear\n/history x\n");
+        assert!(
+            out.contains("Your inputs are kept across sessions in "),
+            "{out}"
+        );
+        assert!(
+            out.contains("Input history across sessions is now off. Saved to"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Inputs already stored stay until /history clear."),
+            "{out}"
+        );
+        assert!(out.contains("kept for this session only"), "{out}");
+        assert!(out.contains("Deleted the input history."), "{out}");
+        assert!(out.contains("Unknown /history option \"x\""), "{out}");
+        assert_eq!(fx.config().save_input_history, Some(false));
     }
 
     #[test]

@@ -64,6 +64,12 @@ pub enum ConfigError {
     },
 }
 
+/// Inputs the history keeps unless `history_size` says otherwise.
+pub const DEFAULT_HISTORY_SIZE: usize = 1000;
+/// The whole history is read into memory (and re-read when saving), so
+/// keep it within reason.
+const MAX_HISTORY_SIZE: usize = 1_000_000;
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Config {
     /// Name of the active model entry. Empty means "not chosen yet".
@@ -77,6 +83,12 @@ pub struct Config {
     /// Format Markdown in replies; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_replies: Option<bool>,
+    /// Keep the input history across sessions; `None` means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_input_history: Option<bool>,
+    /// How many inputs the history keeps; `None` means 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +113,16 @@ impl Config {
     /// Whether to show the thinking of reasoning models (default: no).
     pub fn show_thinking(&self) -> bool {
         self.show_thinking.unwrap_or(false)
+    }
+
+    /// Whether to keep the input history across sessions (default: yes).
+    pub fn save_input_history(&self) -> bool {
+        self.save_input_history.unwrap_or(true)
+    }
+
+    /// How many inputs the history keeps (default: 1000).
+    pub fn history_size(&self) -> usize {
+        self.history_size.unwrap_or(DEFAULT_HISTORY_SIZE)
     }
 
     /// Whether to format Markdown in replies (default: yes).
@@ -142,6 +164,13 @@ impl Config {
             {
                 problems.push(format!("{label}: \"temperature\" must be between 0 and 2"));
             }
+        }
+        if let Some(size) = self.history_size
+            && !(1..=MAX_HISTORY_SIZE).contains(&size)
+        {
+            problems.push(format!(
+                "\"history_size\" must be between 1 and {MAX_HISTORY_SIZE}"
+            ));
         }
         problems
     }
@@ -625,6 +654,25 @@ mod tests {
             parse("{}").unwrap().format_replies(),
             "formatted by default"
         );
+    }
+
+    #[test]
+    fn history_size_has_a_default_and_limits() {
+        assert_eq!(parse("{}").unwrap().history_size(), 1000);
+        assert_eq!(
+            parse(r#"{"history_size": 5000}"#).unwrap().history_size(),
+            5000
+        );
+        for bad in ["0", "1000001"] {
+            let cfg = parse(&format!(r#"{{"history_size": {bad}}}"#)).unwrap();
+            assert_eq!(
+                cfg.problems(),
+                ["\"history_size\" must be between 1 and 1000000"]
+            );
+        }
+        // Not a whole positive number: a parse error.
+        assert!(parse(r#"{"history_size": "lots"}"#).is_err());
+        assert!(parse(r#"{"history_size": -5}"#).is_err());
     }
 
     #[test]

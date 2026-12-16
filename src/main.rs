@@ -14,6 +14,7 @@ mod sse;
 mod test_support;
 mod think;
 mod wizard;
+mod xdg;
 
 use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
@@ -184,7 +185,24 @@ fn chat(loaded: &config::Loaded) -> anyhow::Result<()> {
         ui: terminal.then(|| Box::new(wizard::TerminalUi::new()) as Box<dyn wizard::Ui>),
     };
     if terminal {
-        repl.run(input::EditorInput::new()?, io::stdout().lock())?;
+        let file = loaded
+            .config
+            .save_input_history()
+            .then(xdg::history_file)
+            .flatten();
+        let size = loaded.config.history_size();
+        let editor = match input::EditorInput::new(file.clone(), size) {
+            Ok(editor) => editor,
+            // A history that can't be stored must not stop the chat.
+            Err(e) if file.is_some() => {
+                println!(
+                    "! Input history is session-only: could not use the history file ({e}).\n"
+                );
+                input::EditorInput::new(None, size)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        repl.run(editor, io::stdout().lock())?;
     } else {
         repl.run(input::PlainInput(io::stdin().lock()), io::stdout().lock())?;
     }

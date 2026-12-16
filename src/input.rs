@@ -8,27 +8,25 @@
 //!
 //! Pasted text (bracketed paste) is inserted as a whole and never submitted
 //! halfway. Up/Down move between lines and, at the first/last line, recall
-//! earlier inputs from this session. Tab completes slash commands, model
+//! earlier inputs (kept across sessions in a history file, unless turned
+//! off). Tab completes slash commands, model
 //! names and `@` file paths. Ctrl+X opens the model picker.
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use reedline::{
-    ColumnarMenu, Completer, CompletionResult, EditCommand, Emacs, FileBackedHistory, KeyCode,
-    KeyModifiers, Keybindings, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch,
-    PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, Signal, Span, Suggestion,
-    ValidationResult, Validator, default_emacs_keybindings,
+    ColumnarMenu, Completer, CompletionResult, EditCommand, Emacs, FileBackedHistory, History,
+    HistoryItem, KeyCode, KeyModifiers, Keybindings, MenuBuilder, Prompt, PromptEditMode,
+    PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu,
+    SearchDirection, SearchQuery, Signal, Span, Suggestion, ValidationResult, Validator,
+    default_emacs_keybindings,
 };
-
-use std::path::Path;
 
 use crate::attach;
 use crate::chat::COMMANDS;
-
-/// Max number of inputs kept for Up/Down recall (in memory only).
-const HISTORY_SIZE: usize = 500;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
@@ -53,6 +51,17 @@ pub trait InputSource {
 
     /// Model names offered by Tab completion (if the source supports it).
     fn set_model_names(&mut self, _names: &[String]) {}
+
+    /// Keep the input history in `file` from now on, or only in memory
+    /// (`None`). For sources with a history.
+    fn set_history_file(&mut self, _file: Option<PathBuf>) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Forget the input history, also the one stored in the file.
+    fn clear_history(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Plain line reader (one line per input) for non-terminal input.
@@ -75,12 +84,31 @@ impl<R: BufRead> InputSource for PlainInput<R> {
 pub struct EditorInput {
     editor: Reedline,
     model_names: Arc<Mutex<Vec<String>>>,
+    /// Where the input history is kept; `None`: in memory only.
+    history_file: Option<PathBuf>,
+    /// How many inputs the history keeps (the oldest go first).
+    history_size: usize,
+}
+
+/// An input history of `size` entries kept in `file` (created
+/// owner-only), or in memory.
+fn new_history(file: Option<&Path>, size: usize) -> io::Result<FileBackedHistory> {
+    let history = match file {
+        Some(file) => {
+            crate::xdg::private_file(file)?;
+            FileBackedHistory::with_file(size, file.to_path_buf())
+        }
+        None => FileBackedHistory::new(size),
+    };
+    history.map_err(|e| io::Error::other(e.to_string()))
 }
 
 impl EditorInput {
-    pub fn new() -> io::Result<Self> {
-        let history =
-            FileBackedHistory::new(HISTORY_SIZE).map_err(|e| io::Error::other(e.to_string()))?;
+    /// `history_file`: where to keep the input history across sessions;
+    /// `None` keeps it in memory for this session only. `history_size`:
+    /// how many inputs it keeps.
+    pub fn new(history_file: Option<PathBuf>, history_size: usize) -> io::Result<Self> {
+        let history = new_history(history_file.as_deref(), history_size)?;
         let model_names = Arc::new(Mutex::new(Vec::new()));
         let completer = CommandCompleter {
             model_names: Arc::clone(&model_names),
@@ -99,7 +127,18 @@ impl EditorInput {
         Ok(Self {
             editor,
             model_names,
+            history_file,
+            history_size,
         })
+    }
+
+    /// The inputs in the history, oldest first.
+    fn entries(&self) -> Vec<String> {
+        self.editor
+            .history()
+            .search(SearchQuery::everything(SearchDirection::Forward, None))
+            .map(|items| items.into_iter().map(|i| i.command_line).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -121,6 +160,41 @@ impl InputSource for EditorInput {
         if let Ok(mut current) = self.model_names.lock() {
             names.clone_into(&mut current);
         }
+    }
+
+    fn set_history_file(&mut self, file: Option<PathBuf>) -> io::Result<()> {
+        if file == self.history_file {
+            return Ok(());
+        }
+        let mut history = new_history(file.as_deref(), self.history_size)?;
+        if file.is_none() {
+            // Session-only from now on: Up still finds what's there.
+            for entry in self.entries() {
+                history
+                    .save(HistoryItem::from_command_line(entry))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
+        }
+        let editor = std::mem::replace(&mut self.editor, Reedline::create());
+        self.editor = editor.with_history(Box::new(history));
+        self.history_file = file;
+        Ok(())
+    }
+
+    fn clear_history(&mut self) -> io::Result<()> {
+        // Removes the file too; it's created again (owner-only) so later
+        // inputs don't land in a file with default permissions.
+        let cleared = self.editor.history_mut().clear();
+        if let Err(e) = cleared {
+            let missing = self.history_file.as_ref().is_some_and(|f| !f.exists());
+            if !missing {
+                return Err(io::Error::other(e.to_string()));
+            }
+        }
+        if let Some(file) = &self.history_file {
+            crate::xdg::private_file(file)?;
+        }
+        Ok(())
     }
 }
 
@@ -442,6 +516,69 @@ mod tests {
         assert!(s("a@s").is_empty());
         assert!(s("@src/main.rs and").is_empty());
         assert!(s("@\"my notes.txt\" a").is_empty());
+    }
+
+    /// Type `inputs` into the editor's history and write it to disk, as a
+    /// submitted line does.
+    fn submit(input: &mut EditorInput, inputs: &[&str]) {
+        for line in inputs {
+            let history = input.editor.history_mut();
+            history.save(HistoryItem::from_command_line(*line)).unwrap();
+            history.sync().unwrap();
+        }
+    }
+
+    #[test]
+    fn history_is_kept_across_sessions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("state/inputoutput/history");
+        let mut first = EditorInput::new(Some(file.clone()), 1000).unwrap();
+        submit(&mut first, &["hello", "two\nlines"]);
+        drop(first);
+
+        let second = EditorInput::new(Some(file.clone()), 1000).unwrap();
+        assert_eq!(second.entries(), ["hello", "two\nlines"]);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn history_keeps_the_newest_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("history");
+        let mut input = EditorInput::new(Some(file.clone()), 2).unwrap();
+        submit(&mut input, &["one", "two", "three"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\nthree\n");
+        drop(input);
+        let input = EditorInput::new(Some(file), 2).unwrap();
+        assert_eq!(input.entries(), ["two", "three"]);
+    }
+
+    #[test]
+    fn history_can_be_switched_off_and_cleared() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("history");
+        let mut input = EditorInput::new(Some(file.clone()), 1000).unwrap();
+        submit(&mut input, &["kept"]);
+
+        // Off: earlier inputs stay for Up, new ones don't reach the file.
+        input.set_history_file(None).unwrap();
+        submit(&mut input, &["not on disk"]);
+        assert_eq!(input.entries(), ["kept", "not on disk"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept\n");
+
+        // On again, then clear: memory and file are empty, the file stays
+        // owner-only for later inputs.
+        input.set_history_file(Some(file.clone())).unwrap();
+        input.clear_history().unwrap();
+        assert!(input.entries().is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        submit(&mut input, &["after"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

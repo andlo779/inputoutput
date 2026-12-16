@@ -151,12 +151,14 @@ is created with permissions `0600`, because it can contain API keys.
 | `temperature` | no | 0 to 2. Lower is more focused, higher more varied. Left out = server default. |
 | `system_prompt` | no | Instructions sent before the conversation, e.g. the tone or language of the answers. |
 
-Two settings sit next to `active_model` instead of in a model entry:
+These settings sit next to `active_model` instead of in a model entry:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `show_thinking` | `false` | Show the thinking of reasoning models. `/thinking on` / `off` changes it. |
 | `format_replies` | `true` | Format Markdown in replies. `/format on` / `off` changes it. |
+| `save_input_history` | `true` | Keep your inputs across sessions. `/history on` / `off` changes it. |
+| `history_size` | `1000` | How many inputs the history keeps (1 to 1000000); the oldest go first. |
 
 Without any key, requests are sent without authentication, which is what
 local servers like Ollama expect.
@@ -231,6 +233,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/retry` | Send your last message again and replace the answer. Uses the current model, so `/model other` then `/retry` compares models. |
 | `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
 | `/save [file]` | Save the conversation as a Markdown file (see below). |
+| `/history [on\|off\|clear]` | Keep your inputs across sessions, or only for this one; `clear` deletes them (see below). |
 | `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
 | `/format [on\|off]` | Turn formatting of replies on or off (saved in the config). |
 | `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
@@ -250,7 +253,8 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `\` at the end of a line, then Enter | Continue on the next line |
 | Ctrl+X | Choose the model; what you typed stays in the input |
 | Tab, Shift+Tab | Complete commands, model names and `@` paths, move through the choices |
-| Up / Down | Move between lines; at the first/last line, recall earlier inputs |
+| Up / Down | Move between lines; at the first/last line, recall earlier inputs (also from earlier sessions) |
+| Ctrl+R | Search earlier inputs |
 | Ctrl+C | Stop the reply / clear the input / cancel a wizard |
 | Ctrl+D | Quit (on an empty line) |
 
@@ -265,6 +269,19 @@ terminals use Alt+Enter or Ctrl+J.
 **Alt on macOS:** in Terminal.app and iTerm2, Alt+Enter needs "Use Option as
 Meta key" (Terminal.app: Settings → Profiles → Keyboard; iTerm2: Profiles →
 Keys → Left Option key: Esc+). Ctrl+J always works.
+
+### Input history
+
+Like a shell, inputoutput remembers what you typed, also after you quit:
+Up recalls earlier inputs and Ctrl+R searches them. The last 1000 inputs
+(`"history_size"` in the config changes that) are kept in `~/.local/state/inputoutput/history` (`$XDG_STATE_HOME` if
+set), readable only by you. Only your inputs are stored, not the replies;
+API keys typed into `/add-model` never are.
+
+Everything else you type is stored, including text you paste into a
+message. `/history off` keeps inputs for the current session only (saved
+in the config), `/history clear` deletes what is stored, and `/history`
+shows where the file is.
 
 ### Saving conversations
 

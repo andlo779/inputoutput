@@ -16,12 +16,7 @@ use crate::client::{Message, Role};
 
 /// The folder for conversations saved without a name.
 pub fn conversations_dir(home: &Path, xdg_data_home: Option<&str>) -> PathBuf {
-    // The spec says to ignore relative paths.
-    let data = match xdg_data_home.filter(|d| Path::new(d).is_absolute()) {
-        Some(dir) => PathBuf::from(dir),
-        None => home.join(".local/share"),
-    };
-    data.join("inputoutput").join("conversations")
+    crate::xdg::data_dir(home, xdg_data_home).join("conversations")
 }
 
 /// The text the user typed for a message (without attached files).
