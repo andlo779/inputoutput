@@ -82,14 +82,14 @@ the Homebrew tap once `--version` exists.
       Replaces the last turn (complete or stopped reply); after an error the
       message is simply resent. Uses the current model.
 
-- [ ] Release notes: a hand-written `CHANGELOG.md` (Keep a Changelog style:
-      Added / Changed / Fixed per version, plus an Unreleased section). The
-      assistant drafts each section from the commits as part of the release
-      bump; the release workflow uses the tag's section as the release text
-      (instead of `--generate-notes`, which is empty without pull requests)
-      and stops before building if it is missing. Start with sections for
-      0.1.0 and 0.2.0 from the git history; the user pastes them into the
-      existing GitHub releases.
+- [x] Release notes: `CHANGELOG.md` (Keep a Changelog: Added / Changed /
+      Fixed per version, Unreleased at the top), written from the git
+      history for 0.1.0 to 0.3.0. The release workflow takes the tag's
+      section as the release text (`packaging/release-notes.sh`) and stops
+      before building if it is missing. The assistant drafts the section
+      from the commits as part of each release bump. Still open: the user
+      pastes the sections into the existing GitHub releases (v0.1.0 to
+      v0.3.0) by hand.
 
 ### Medium
 - [x] Model ID from a list in `/add-model` / `/edit-model`: ask the server
