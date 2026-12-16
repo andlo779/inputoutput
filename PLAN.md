@@ -132,6 +132,29 @@ the Homebrew tap once `--version` exists.
       to the tap with the deploy key in the secret `HOMEBREW_TAP_DEPLOY_KEY`.
       Not done: homebrew-core once the project is better known.
 
+### Tools (function calling)
+The user wants to build out tooling: the model asks inputoutput for
+information, inputoutput answers, the model continues. Chosen over putting
+the date into the system prompt. Order: the foundation, then the tools.
+
+- [ ] Tool calling foundation: send the available `tools` with the request;
+      collect streamed `tool_calls` deltas (arguments arrive in pieces, per
+      index); run the tool; add the assistant message with its `tool_calls`
+      and a `tool` message with each result to the history; send again until
+      the model answers normally (with a limit on rounds). Show a short dim
+      line when a tool runs (e.g. `⚙ current date and time`). Models or
+      servers without tool support: a per-model setting to turn tools off,
+      and/or retry without tools when the server rejects them. Check how
+      `/retry`, `/copy`, Ctrl+C and the thinking display work with tool
+      rounds.
+- [ ] Tool 1, date and time: local date, weekday, time and time zone (IANA
+      name and UTC offset) from the computer, no arguments. Probably the
+      `jiff` crate for time zones.
+- [ ] Tool 2, location: the user's location from a config setting (e.g.
+      `"location": "Stockholm, Sweden"`). No automatic detection (that would
+      send the IP address to a lookup service). Without the setting the tool
+      isn't offered, or it answers that the location is unknown.
+
 ---
 
 ## Acceptance criteria (from the task)
