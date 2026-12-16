@@ -10,6 +10,10 @@ All notable changes to inputoutput. The format follows
 
 - Syntax colours in code blocks for about 220 languages. They use your
   terminal theme's colours, so they suit light and dark themes.
+- `/stats on` shows tokens and speed after each answer, e.g. "452 tokens ·
+  7.5 s · 60 tok/s · first token after 0.4 s". Token counts come from the
+  server (`stream_options.include_usage`); servers without them get an
+  estimate.
 - `/compact` summarises the conversation so far to make room in the
   model's context; your last 2 exchanges stay word for word. With
   `/thinking on` the summary is shown dimmed; `/compact all` includes the

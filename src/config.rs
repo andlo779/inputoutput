@@ -83,6 +83,9 @@ pub struct Config {
     /// Format Markdown in replies; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_replies: Option<bool>,
+    /// Show tokens and speed after each answer; `None` means no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_stats: Option<bool>,
     /// Keep the input history across sessions; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_input_history: Option<bool>,
@@ -259,6 +262,11 @@ impl Config {
     /// How many inputs the history keeps (default: 1000).
     pub fn history_size(&self) -> usize {
         self.history_size.unwrap_or(DEFAULT_HISTORY_SIZE)
+    }
+
+    /// Whether to show tokens and speed after each answer (default: no).
+    pub fn show_stats(&self) -> bool {
+        self.show_stats.unwrap_or(false)
     }
 
     /// Whether to format Markdown in replies (default: yes).

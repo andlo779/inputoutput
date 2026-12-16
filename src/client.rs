@@ -1,6 +1,8 @@
 //! Client for OpenAI-compatible `POST {base_url}/chat/completions`.
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -87,6 +89,35 @@ pub struct FunctionCall {
 pub struct Answer {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    /// Token counts, if the server reported them.
+    pub usage: Option<Usage>,
+    /// From sending the request to the first piece of the reply (`None`
+    /// if the reply came in one piece, not streamed).
+    pub first_piece: Option<Duration>,
+    /// From sending the request to the end of the reply.
+    pub elapsed: Duration,
+}
+
+/// Token counts reported by the server (`usage`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// What the model read: the whole request.
+    pub prompt_tokens: Option<u64>,
+    /// What it wrote (including any thinking).
+    pub completion_tokens: Option<u64>,
+}
+
+impl Usage {
+    /// From a response's `usage` field, if it has one.
+    fn from(value: &serde_json::Value) -> Option<Usage> {
+        let usage = value.get("usage").filter(|u| u.is_object())?;
+        let count = |key: &str| usage.get(key).and_then(serde_json::Value::as_u64);
+        let usage = Usage {
+            prompt_tokens: count("prompt_tokens"),
+            completion_tokens: count("completion_tokens"),
+        };
+        (usage != Usage::default()).then_some(usage)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -132,6 +163,14 @@ struct ChatRequest<'a> {
     /// Tool definitions (OpenAI function calling); left out when empty.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     tools: &'a [serde_json::Value],
+    /// Asks for token counts at the end of the stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Deserialize)]
@@ -191,21 +230,25 @@ fn is_json(response: &reqwest::Response) -> bool {
 }
 
 /// Parse a non-streaming `chat.completion` body.
-fn parse_full_response(text: &str) -> Result<ResponseMessage, ClientError> {
-    let parsed: ChatResponse = serde_json::from_str(text)
-        .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(text))))?;
-    parsed
+fn parse_full_response(text: &str) -> Result<(ResponseMessage, Option<Usage>), ClientError> {
+    let invalid =
+        |e: serde_json::Error| ClientError::InvalidResponse(format!("{e} in {}", truncate(text)));
+    let value: serde_json::Value = serde_json::from_str(text).map_err(invalid)?;
+    let usage = Usage::from(&value);
+    let parsed: ChatResponse = serde_json::from_value(value).map_err(invalid)?;
+    let message = parsed
         .choices
         .into_iter()
         .next()
         .map(|c| c.message)
         .filter(|m| m.content.is_some() || m.thinking().is_some() || m.tool_calls.is_some())
-        .ok_or_else(|| ClientError::InvalidResponse("the reply contained no message".into()))
+        .ok_or_else(|| ClientError::InvalidResponse("the reply contained no message".into()))?;
+    Ok((message, usage))
 }
 
 /// Parse one `chat.completion.chunk` event; returns its delta, if any.
 /// An `{"error": ..}` event is turned into an error.
-fn parse_stream_event(data: &str) -> Result<Option<ResponseMessage>, ClientError> {
+fn parse_stream_event(data: &str) -> Result<(Option<ResponseMessage>, Option<Usage>), ClientError> {
     let value: serde_json::Value = serde_json::from_str(data)
         .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(data))))?;
     if value.get("error").is_some() {
@@ -213,9 +256,31 @@ fn parse_stream_event(data: &str) -> Result<Option<ResponseMessage>, ClientError
             api_message(data).unwrap_or_default(),
         ));
     }
+    let usage = Usage::from(&value);
     let chunk: StreamChunk = serde_json::from_value(value)
         .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(data))))?;
-    Ok(chunk.choices.into_iter().next().and_then(|c| c.delta))
+    Ok((
+        chunk.choices.into_iter().next().and_then(|c| c.delta),
+        usage,
+    ))
+}
+
+/// The error for a failed request: tools the server rejects (e.g.
+/// Ollama: "… does not support tools"; llama.cpp: "tools param requires
+/// --jinja flag"; vLLM: "\"auto\" tool choice requires
+/// --enable-auto-tool-choice …"), or the error for the status.
+fn failure(
+    status: StatusCode,
+    text: &str,
+    tools: &[serde_json::Value],
+    url: &Url,
+    model: &str,
+) -> ClientError {
+    if !tools.is_empty() && text.to_lowercase().contains("tool") {
+        let message = api_message(text).unwrap_or_else(|| truncate(text));
+        return ClientError::ToolsUnsupported(message);
+    }
+    status_error(status, text, url, model)
 }
 
 /// Pass a message's thinking and content through the splitter.
@@ -311,6 +376,8 @@ impl ToolCalls {
 
 pub struct Client {
     http: reqwest::Client,
+    /// Base URLs whose server rejected `stream_options` (token counts).
+    no_usage: Mutex<HashSet<String>>,
     read_timeout: Duration,
     list_timeout: Duration,
 }
@@ -329,6 +396,7 @@ impl Client {
             .map_err(|e| ClientError::Network(error_chain(&e)))?;
         Ok(Self {
             http,
+            no_usage: Mutex::new(HashSet::new()),
             read_timeout: read,
             list_timeout: LIST_TIMEOUT.min(read),
         })
@@ -395,24 +463,49 @@ impl Client {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| Message::new(Role::System, s));
-        let body = ChatRequest {
-            model: &model.model,
-            messages: system.iter().chain(history).collect(),
-            temperature: model.temperature,
-            stream: true,
-            tools,
+        let messages: Vec<&Message> = system.iter().chain(history).collect();
+        let started = Instant::now();
+        let mut ask_usage = !self
+            .no_usage
+            .lock()
+            .is_ok_and(|urls| urls.contains(&model.base_url));
+        let (status, mut response) = loop {
+            let body = ChatRequest {
+                model: &model.model,
+                messages: messages.clone(),
+                temperature: model.temperature,
+                stream: true,
+                tools,
+                stream_options: ask_usage.then_some(StreamOptions {
+                    include_usage: true,
+                }),
+            };
+            let mut request = self.http.post(url.clone()).json(&body);
+            if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+                request = request.bearer_auth(key);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| self.map_send_error(e, &url))?;
+            let status = response.status();
+            if status.is_success() || !ask_usage {
+                break (status, response);
+            }
+            // Some servers reject the (optional) token counts: ask again
+            // without them, and don't ask that server again.
+            let text = response
+                .text()
+                .await
+                .map_err(|e| self.map_send_error(e, &url))?;
+            if !text.contains("stream_options") {
+                return Err(failure(status, &text, tools, &url, &model.model));
+            }
+            if let Ok(mut urls) = self.no_usage.lock() {
+                urls.insert(model.base_url.clone());
+            }
+            ask_usage = false;
         };
-
-        let mut request = self.http.post(url.clone()).json(&body);
-        if let Some(key) = api_key.filter(|k| !k.is_empty()) {
-            request = request.bearer_auth(key);
-        }
-
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| self.map_send_error(e, &url))?;
-        let status = response.status();
         let mut splitter = Splitter::new();
         let mut calls = ToolCalls::default();
 
@@ -422,25 +515,23 @@ impl Client {
                 .await
                 .map_err(|e| self.map_send_error(e, &url))?;
             if !status.is_success() {
-                // e.g. Ollama: "… does not support tools"; llama.cpp:
-                // "tools param requires --jinja flag"; vLLM: "\"auto\" tool
-                // choice requires --enable-auto-tool-choice …"
-                if !tools.is_empty() && text.to_lowercase().contains("tool") {
-                    let message = api_message(&text).unwrap_or_else(|| truncate(&text));
-                    return Err(ClientError::ToolsUnsupported(message));
-                }
-                return Err(status_error(status, &text, &url, &model.model));
+                return Err(failure(status, &text, tools, &url, &model.model));
             }
-            let message = parse_full_response(&text)?;
+            let (message, usage) = parse_full_response(&text)?;
             take(&mut splitter, &mut calls, &message, &mut on_delta);
             return Ok(Answer {
                 text: splitter.finish(&mut on_delta),
                 tool_calls: calls.finish(),
+                usage,
+                first_piece: None,
+                elapsed: started.elapsed(),
             });
         }
 
         let mut parser = SseParser::new();
         let mut saw_event = false;
+        let mut first_piece = None;
+        let mut usage = None;
         loop {
             let chunk = response
                 .chunk()
@@ -459,9 +550,12 @@ impl Client {
                     done = true;
                     break;
                 }
-                if let Some(delta) = parse_stream_event(&data)? {
+                let (delta, chunk_usage) = parse_stream_event(&data)?;
+                if let Some(delta) = delta {
+                    first_piece.get_or_insert_with(|| started.elapsed());
                     take(&mut splitter, &mut calls, &delta, &mut on_delta);
                 }
+                usage = chunk_usage.or(usage);
             }
             if end && !saw_event {
                 return Err(ClientError::InvalidResponse(
@@ -472,6 +566,9 @@ impl Client {
                 return Ok(Answer {
                     text: splitter.finish(&mut on_delta),
                     tool_calls: calls.finish(),
+                    usage,
+                    first_piece,
+                    elapsed: started.elapsed(),
                 });
             }
         }
@@ -712,7 +809,8 @@ mod tests {
                     {"role": "user", "content": "How are you?"}
                 ],
                 "temperature": 0.5,
-                "stream": true
+                "stream": true,
+                "stream_options": {"include_usage": true}
             })))
             .respond_with(sse_reply(&["Fi", "ne."]))
             .expect(1)
@@ -746,7 +844,8 @@ mod tests {
             .and(body_json(json!({
                 "model": "test-model",
                 "messages": [{"role": "user", "content": "Hi"}],
-                "stream": true
+                "stream": true,
+                "stream_options": {"include_usage": true}
             })))
             .respond_with(sse_reply(&["ok"]))
             .mount(&server)
@@ -897,6 +996,105 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&server.received_requests().await.unwrap()[1].body).unwrap();
         assert!(body.get("tools").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn reports_token_counts_and_timing() {
+        let ms = Duration::from_millis;
+        let usage =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":2}}\n\n";
+        let url = streaming_server(vec![
+            (ms(50), delta_event("Hel")),
+            (ms(50), delta_event("lo")),
+            (ms(0), usage.into()),
+            (ms(0), DONE_EVENT.into()),
+        ])
+        .await;
+        let answer = Client::new()
+            .unwrap()
+            .stream(&model(&url), None, &user("Hi"), &[], |_| {})
+            .await
+            .unwrap();
+        assert_eq!(answer.text, "Hello");
+        assert_eq!(
+            answer.usage,
+            Some(Usage {
+                prompt_tokens: Some(120),
+                completion_tokens: Some(2)
+            })
+        );
+        let first = answer.first_piece.unwrap();
+        assert!(
+            first >= ms(40) && answer.elapsed >= first + ms(40),
+            "{answer:?}"
+        );
+
+        // Plain JSON: counts, but no streaming times.
+        let template = ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1}
+        }));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let answer = Client::new()
+            .unwrap()
+            .stream(&model(&server.uri()), None, &user("Hi"), &[], |_| {})
+            .await
+            .unwrap();
+        assert_eq!(answer.usage.unwrap().completion_tokens, Some(1));
+        assert_eq!(answer.first_piece, None);
+    }
+
+    /// Rejects requests with `stream_options`, like some strict servers.
+    struct NoStreamOptions;
+    impl wiremock::Respond for NoStreamOptions {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            if body.get("stream_options").is_some() {
+                return ResponseTemplate::new(422)
+                    .set_body_string("extra fields not permitted: stream_options");
+            }
+            ResponseTemplate::new(200).set_body_raw(
+                format!("{}{DONE_EVENT}", delta_event("ok")),
+                "text/event-stream",
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn servers_without_token_counts_still_work() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(NoStreamOptions)
+            .mount(&server)
+            .await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        for _ in 0..2 {
+            let answer = client
+                .stream(&m, None, &user("Hi"), &[], |_| {})
+                .await
+                .unwrap();
+            assert_eq!(answer.text, "ok");
+            assert_eq!(answer.usage, None);
+        }
+        // Asked once with, once without; then remembered.
+        let asked: Vec<bool> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                serde_json::from_slice::<Value>(&r.body)
+                    .unwrap()
+                    .get("stream_options")
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(asked, [true, false, false]);
     }
 
     #[tokio::test]

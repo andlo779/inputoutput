@@ -161,6 +161,7 @@ These settings sit next to `active_model` instead of in a model entry:
 |---|---|---|
 | `show_thinking` | `false` | Show the thinking of reasoning models. `/thinking on` / `off` changes it. |
 | `format_replies` | `true` | Format Markdown in replies. `/format on` / `off` changes it. |
+| `show_stats` | `false` | Show tokens and speed after each answer. `/stats on` / `off` changes it. |
 | `save_input_history` | `true` | Keep your inputs across sessions. `/history on` / `off` changes it. |
 | `profile` | none | What models are told about you; set up with `/profile` (see below). |
 | `ask_for_profile` | `true` | `false` after you chose "don't ask again" for the profile question at startup. |
@@ -242,6 +243,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/profile` | Set up or change what models are told about you (see below). |
 | `/history [on\|off\|clear]` | Keep your inputs across sessions, or only for this one; `clear` deletes them (see below). |
 | `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
+| `/stats [on\|off]` | Show tokens and speed after each answer (saved in the config). |
 | `/format [on\|off]` | Turn formatting of replies on or off (saved in the config). |
 | `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
 | `/edit-model [name]` | Change a model. |
@@ -383,6 +385,20 @@ Compacting pays off for long conversations. Below about 500 tokens, the
 app says there's too little to compact without asking the model. If you
 stop it with Ctrl+C, it fails, or the summary isn't shorter than the
 messages, nothing changes. For a new topic, `/clear` is usually the better choice.
+
+### Answer statistics
+
+`/stats on` adds a dimmed line after each answer:
+
+```
+452 tokens · 7.5 s · 60 tok/s · first token after 0.4 s
+```
+
+That is what the model wrote (thinking included), how long it took to
+write it, the speed, and the wait before the first word (reading your
+message, maybe loading the model). The token count comes from the server;
+servers that don't report it get an estimate, marked with `~`. `/stats off`
+hides the line again.
 
 ### Saving conversations
 

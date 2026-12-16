@@ -53,11 +53,84 @@ pub struct Session {
     last_typed: Option<String>,
     /// Models (by name) whose server rejected tools in this session.
     no_tools: std::collections::HashSet<String>,
+    /// Numbers about the last complete reply (`/stats`).
+    last_stats: Option<Stats>,
+}
+
+/// Numbers about a reply, for `/stats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stats {
+    /// Tokens the model wrote (all rounds, thinking included).
+    pub tokens: u64,
+    /// `tokens` is an estimate: the server reported no counts.
+    pub estimated: bool,
+    /// Time spent writing: from the first piece to the end, all rounds.
+    /// `None` if the reply wasn't streamed.
+    pub writing: Option<std::time::Duration>,
+    /// From sending to the end, all rounds.
+    pub total: std::time::Duration,
+    /// Until the first piece of the reply.
+    pub first_piece: Option<std::time::Duration>,
+    /// Requests the reply took (more than one with tools).
+    rounds: u32,
+}
+
+impl Stats {
+    /// Count one round of a reply; `written`: the characters it showed.
+    fn add(&mut self, answer: &crate::client::Answer, written: usize) {
+        match answer.usage.and_then(|u| u.completion_tokens) {
+            Some(tokens) => self.tokens += tokens,
+            None => {
+                // About 4 characters per token.
+                self.tokens += written.div_ceil(4) as u64;
+                self.estimated = true;
+            }
+        }
+        let writing = answer
+            .first_piece
+            .map(|first| answer.elapsed.saturating_sub(first));
+        if self.rounds == 0 {
+            self.first_piece = answer.first_piece;
+            self.writing = writing;
+        } else {
+            // Only known if every round was streamed.
+            self.writing = self.writing.zip(writing).map(|(a, b)| a + b);
+        }
+        self.total += answer.elapsed;
+        self.rounds += 1;
+    }
+
+    /// e.g. `452 tokens · 7.5 s · 60 tok/s · first token after 0.4 s`
+    pub fn line(&self) -> String {
+        let about = if self.estimated { "~" } else { "" };
+        let unit = if self.tokens == 1 { "token" } else { "tokens" };
+        let mut parts = vec![format!("{about}{} {unit}", self.tokens)];
+        match self.writing {
+            Some(writing) => {
+                parts.push(format!("{:.1} s", writing.as_secs_f64()));
+                // Too short to say anything about speed.
+                if writing.as_secs_f64() >= 0.1 {
+                    let speed = self.tokens as f64 / writing.as_secs_f64();
+                    parts.push(format!("{about}{speed:.0} tok/s"));
+                }
+            }
+            None => parts.push(format!("{:.1} s", self.total.as_secs_f64())),
+        }
+        if let Some(first) = self.first_piece {
+            parts.push(format!("first token after {:.1} s", first.as_secs_f64()));
+        }
+        parts.join(" · ")
+    }
 }
 
 impl Session {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Numbers about the last complete reply.
+    pub fn last_stats(&self) -> Option<Stats> {
+        self.last_stats
     }
 
     /// The conversation so far.
@@ -166,6 +239,8 @@ impl Session {
         tokio::pin!(cancel);
         let mut partial = String::new();
         let mut round = 0;
+        let mut stats = Stats::default();
+        self.last_stats = None;
         let outcome = loop {
             let offered = if round + 1 < MAX_TOOL_ROUNDS && !self.no_tools.contains(&model.name) {
                 tools
@@ -173,10 +248,17 @@ impl Session {
                 &[]
             };
             partial.clear();
+            // For an estimate if the server sends no token counts.
+            let mut written = 0;
             let result = {
                 let stream = client.stream(model, api_key, &self.history, offered, |d| {
-                    if let Delta::Text(text) = d {
-                        partial.push_str(text);
+                    match d {
+                        Delta::Text(text) => {
+                            partial.push_str(text);
+                            written += text.chars().count();
+                        }
+                        Delta::Thinking(text) => written += text.chars().count(),
+                        _ => {}
                     }
                     on_delta(d);
                 });
@@ -194,8 +276,11 @@ impl Session {
                     ));
                 }
                 Some(Err(e)) => break Some(Err(e)),
-                Some(Ok(answer)) if answer.tool_calls.is_empty() => break Some(Ok(answer.text)),
                 Some(Ok(answer)) => {
+                    stats.add(&answer, written);
+                    if answer.tool_calls.is_empty() {
+                        break Some(Ok(answer.text));
+                    }
                     let calls = answer.tool_calls.clone();
                     self.history.push(Message {
                         tool_calls: answer.tool_calls,
@@ -213,6 +298,9 @@ impl Session {
                 }
             }
         };
+        if let Some(Ok(_)) = outcome {
+            self.last_stats = Some(stats);
+        }
         let (reply, kept) = match outcome {
             Some(Ok(reply)) => {
                 self.history
@@ -380,6 +468,8 @@ pub enum Command {
     Thinking(Option<String>),
     /// Turn Markdown formatting of replies on or off.
     Format(Option<String>),
+    /// Show tokens and speed after each answer, or not.
+    Stats(Option<String>),
     /// Save the conversation; optional file name.
     Save(Option<String>),
     /// Set up or change what models are told about the user.
@@ -417,6 +507,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "retry" => Command::Retry,
         "thinking" => Command::Thinking(arg),
         "format" => Command::Format(arg),
+        "stats" => Command::Stats(arg),
         "save" => Command::Save(arg),
         "profile" => Command::Profile,
         "compact" => Command::Compact(arg),
@@ -502,6 +593,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/stats",
+        description: "show tokens and speed after each answer (on/off)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/clear",
         description: "start a new conversation",
         takes_model: false,
@@ -529,6 +625,7 @@ Commands:
   /history [on|off|clear]  keep inputs across sessions, or delete them
   /thinking [on|off]    show or hide the thinking of reasoning models
   /format [on|off]      turn formatting of replies (Markdown) on or off
+  /stats [on|off]       show tokens and speed after each answer
   /add-model            add a model connection (wizard)
   /edit-model [name]    change a model connection
   /remove-model [name]  remove a model connection
@@ -581,6 +678,15 @@ const HISTORY: Toggle = Toggle {
     states: ("on", "off"),
     get: Config::save_input_history,
     set: |c, v| c.save_input_history = Some(v),
+};
+
+const STATS: Toggle = Toggle {
+    command: "/stats",
+    key: "show_stats",
+    subject: "The statistics line after answers",
+    states: ("shown", "hidden"),
+    get: Config::show_stats,
+    set: |c, v| c.show_stats = Some(v),
 };
 
 const FORMAT: Toggle = Toggle {
@@ -660,6 +766,7 @@ impl Repl<'_> {
                     self.toggle(&THINKING, what.as_deref(), &mut out)?
                 }
                 Some(Command::Format(what)) => self.toggle(&FORMAT, what.as_deref(), &mut out)?,
+                Some(Command::Stats(what)) => self.toggle(&STATS, what.as_deref(), &mut out)?,
                 Some(Command::Save(file)) => self.save(&session, file.as_deref(), &mut out)?,
                 Some(Command::Profile) => self.wizard(&mut out, Self::profile, None)?,
                 Some(Command::Compact(focus)) => {
@@ -759,7 +866,15 @@ impl Repl<'_> {
         }
         view.end(out)?;
         match result {
-            Ok(Reply::Complete(_)) => writeln!(out),
+            Ok(Reply::Complete(_)) => {
+                if self.config.show_stats()
+                    && let Some(stats) = session.last_stats()
+                {
+                    let dim = console::Style::new().dim().force_styling(self.color);
+                    writeln!(out, "{}", dim.apply_to(stats.line()))?;
+                }
+                writeln!(out)
+            }
             Ok(Reply::Cancelled(_)) => writeln!(out, "[reply stopped]\n"),
             Err(e) => writeln!(out, "error: {e}\n"),
         }
@@ -2054,6 +2169,68 @@ mod tests {
         let sent = bodies(server.received_requests().await.unwrap());
         assert_eq!(sent.len(), MAX_TOOL_ROUNDS);
         assert!(sent.last().unwrap().get("tools").is_none());
+    }
+
+    #[test]
+    fn stats_line() {
+        let s = |tokens, estimated, writing: Option<u64>, first: Option<u64>| Stats {
+            tokens,
+            estimated,
+            writing: writing.map(Duration::from_millis),
+            total: Duration::from_millis(9000),
+            first_piece: first.map(Duration::from_millis),
+            rounds: 1,
+        };
+        assert_eq!(
+            s(452, false, Some(7500), Some(400)).line(),
+            "452 tokens · 7.5 s · 60 tok/s · first token after 0.4 s"
+        );
+        assert_eq!(
+            s(12, true, Some(200), Some(300)).line(),
+            "~12 tokens · 0.2 s · ~60 tok/s · first token after 0.3 s"
+        );
+        // Too short for a speed; not streamed: the total time.
+        assert_eq!(
+            s(1, false, Some(20), Some(100)).line(),
+            "1 token · 0.0 s · first token after 0.1 s"
+        );
+        assert_eq!(s(5, false, None, None).line(), "5 tokens · 9.0 s");
+    }
+
+    #[tokio::test]
+    async fn stats_add_up_over_tool_rounds() {
+        let server = tool_server(true, false).await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let mut s = Session::new();
+        send_with_tools(&mut s, &client, &m, "What's the date?")
+            .await
+            .0
+            .unwrap();
+        let stats = s.last_stats().unwrap();
+        // The mock sends no counts: an estimate over both rounds.
+        assert!(stats.estimated);
+        assert!(stats.tokens >= 4, "{stats:?}");
+        assert_eq!(stats.rounds, 2);
+        assert!(stats.writing.is_some() && stats.first_piece.is_some());
+    }
+
+    #[test]
+    fn stats_command_shows_the_line() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&format!(
+            r#"{{"active_model": "a", "models": [{{"name": "a", "base_url": "{}", "model": "m"}}]}}"#,
+            server.uri()
+        ));
+        let out = fx.run_plain("hi\n/stats on\nhi again\n");
+        assert!(
+            out.contains("The statistics line after answers is now shown"),
+            "{out}"
+        );
+        let lines: Vec<&str> = out.lines().filter(|l| l.contains("tokens ·")).collect();
+        assert_eq!(lines.len(), 1, "only after /stats on: {out}");
+        assert!(lines[0].starts_with("~2 tokens · "), "{out}");
     }
 
     #[test]
