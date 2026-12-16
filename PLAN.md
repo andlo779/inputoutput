@@ -111,9 +111,19 @@ the Homebrew tap once `--version` exists.
       Deferred by the user once; `/model` covers it for now.
 
 ### Larger
-- [ ] Formatted replies: render Markdown while streaming (bold, lists, code
-      blocks with syntax colours). Printed lines can't change, so render line by
-      line.
+- [x] Formatted replies: each answer line streams in raw and is redrawn
+      formatted when complete (cursor up over its wrapped rows, clear,
+      print; lines taller than the screen stay raw). Headings, bold, italic,
+      strikethrough, inline code, fenced code blocks (fences dimmed, code
+      cyan, nothing formatted inside), bullets `•`, quotes, rules, links
+      with the URL dimmed, escapes (`src/markdown.rs`). Only in a terminal
+      with colours; one-shot, piped and `NO_COLOR` stay raw; `/copy` copies
+      the raw text. The thinking stays unformatted (dimmed).
+- [ ] Syntax colours in code blocks (follow-up to formatted replies): e.g.
+      the `syntect` crate, highlighting line by line. Needs a theme that
+      works on light and dark terminals (or mapping to the 16 terminal
+      colours); show the user options first. Also open: tables (aligned
+      columns need the whole table) and a setting to turn formatting off.
 - [x] Show the "thinking" of reasoning models (DeepSeek-R1, Qwen3, ...):
       hidden by default (the user's choice after trying it); with
       `/thinking on` / `"show_thinking": true` (saved) dimmed with a `│`
