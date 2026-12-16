@@ -6,6 +6,11 @@ All notable changes to inputoutput. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Syntax colours in code blocks for about 220 languages. They use your
+  terminal theme's colours, so they suit light and dark themes.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

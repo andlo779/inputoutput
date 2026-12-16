@@ -6,7 +6,10 @@
 //! line into styled text; it remembers whether a code block is open.
 //!
 //! Supported: headings, bold, italic, strikethrough, inline code, fenced
-//! code blocks, bullet lists, quotes, rules, links and backslash escapes.
+//! code blocks (with syntax colours, see `highlight`), bullet lists,
+//! quotes, rules, links and backslash escapes.
+
+use crate::highlight::CodeHighlighter;
 
 // SGR codes with their own "off" codes, so styles can nest.
 const BOLD: (&str, &str) = ("\x1b[1m", "\x1b[22m");
@@ -21,10 +24,12 @@ fn styled(style: (&str, &str), text: &str) -> String {
 }
 
 /// Formats the lines of one reply.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Renderer {
     /// The open code fence: its character and length.
     fence: Option<(char, usize)>,
+    /// Syntax colours for the open code block, if its language is known.
+    code: Option<CodeHighlighter>,
 }
 
 impl Renderer {
@@ -42,12 +47,22 @@ impl Renderer {
                 && trimmed.trim_start_matches(ch).trim().is_empty();
             if closes {
                 self.fence = None;
+                self.code = None;
                 return styled(DIM, line);
+            }
+            if let Some(highlighter) = self.code.as_mut() {
+                match highlighter.line(line) {
+                    Some(coloured) => return coloured,
+                    // The grammar failed: the rest of the block is plain.
+                    None => self.code = None,
+                }
             }
             return styled(CODE, line);
         }
         if let Some(open) = fence(trimmed) {
             self.fence = Some(open);
+            // The info string after the fence names the language.
+            self.code = CodeHighlighter::new(trimmed.trim_start_matches(open.0));
             return styled(DIM, line);
         }
 
@@ -352,9 +367,9 @@ mod tests {
     #[test]
     fn code_blocks_are_left_alone() {
         assert_eq!(
-            lines("```rust\nlet x = **y**;\n# not a heading\n```\n**after**"),
+            lines("```\nlet x = **y**;\n# not a heading\n```\n**after**"),
             [
-                "<dim>```rust</b|dim>",
+                "<dim>```</b|dim>",
                 "<c>let x = **y**;</c>",
                 "<c># not a heading</c>",
                 "<dim>```</b|dim>",
@@ -366,6 +381,19 @@ mod tests {
             lines("````\n```\n````"),
             ["<dim>````</b|dim>", "<c>```</c>", "<dim>````</b|dim>"]
         );
+    }
+
+    #[test]
+    fn known_languages_get_syntax_colours() {
+        let out = lines("```rust\nlet x = **y**;\n```\n```nope\nlet x;\n```");
+        // Highlighted: plain text plus colours, not all cyan, nothing
+        // formatted as Markdown.
+        assert!(out[1].starts_with("\x1b[35mlet</c>"), "{out:?}");
+        assert!(!out[1].starts_with("<c>"), "{out:?}");
+        assert!(out[1].contains("**y**"), "{out:?}");
+        assert_eq!(out[2], "<dim>```</b|dim>");
+        // Unknown language: cyan as before.
+        assert_eq!(out[4], "<c>let x;</c>");
     }
 
     #[test]

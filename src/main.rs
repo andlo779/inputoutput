@@ -5,6 +5,7 @@ mod cli;
 mod client;
 mod clipboard;
 mod config;
+mod highlight;
 mod input;
 mod markdown;
 mod sse;

@@ -22,7 +22,7 @@ Blinking cursor waits,
 - Add, change and remove models from inside the app, or edit the config file
   by hand. Comments in the file are kept when the app saves it.
 - Replies are formatted: headings, **bold**, *italic*, lists, quotes,
-  links and coloured code.
+  links, and code blocks with syntax colours for about 220 languages.
 - Send files along with a message: `explain @src/main.rs`.
 - Reasoning models (DeepSeek-R1, Qwen3, Gemma 4, ...) can show their
   thinking dimmed before the answer (`/thinking on`).
@@ -186,6 +186,13 @@ Models answer in Markdown. The app shows it formatted: headings and
 with a margin, `---` as a line, links as underlined text with the address
 after it, and code in colour. Code blocks keep their ``` fences (dimmed), so
 copying a block with the mouse gives valid Markdown.
+
+Code blocks that name their language (```` ```rust ````, ```` ```py ````,
+```` ```toml ````, ...) get syntax colours. They use the 16 colours of your
+terminal theme, so they fit light and dark themes alike: keywords magenta,
+strings green, numbers yellow, functions blue, types cyan, comments grey.
+About 220 languages are known (the set the `bat` tool uses); other code
+blocks are shown in a single colour.
 
 Each line appears as it streams in and is redrawn formatted once it is
 complete. Formatting is only used in an interactive terminal with colours:
