@@ -31,7 +31,7 @@ impl Attached {
             "{} ({} {lines}, {})",
             self.path,
             self.lines,
-            size(self.bytes)
+            size(self.bytes as u64)
         )
     }
 }
@@ -169,7 +169,7 @@ fn read_text(written: &str, path: &Path) -> Result<String, String> {
     if meta.len() > MAX_BYTES {
         return Err(format!(
             "@{written} is too large ({}; the limit is 1 MB)",
-            size(meta.len() as usize)
+            size(meta.len())
         ));
     }
     let bytes = fs::read(path).map_err(|e| format!("@{written}: {e}"))?;
@@ -190,7 +190,7 @@ fn longest_backtick_run(text: &str) -> usize {
 }
 
 /// `999 bytes`, `3.4 KB`, `1.2 MB`
-fn size(bytes: usize) -> String {
+fn size(bytes: u64) -> String {
     match bytes {
         0..1000 => format!("{bytes} bytes"),
         1000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1000.0),

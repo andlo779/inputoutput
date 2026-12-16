@@ -323,7 +323,7 @@ fn table(lines: &[String], width: usize) -> Option<String> {
     Some(out.join("\n"))
 }
 
-/// A line opening or closing a code fence: three or more ` or ~.
+/// A line opening or closing a code fence: three or more backticks or tildes.
 fn fence(line: &str) -> Option<(char, usize)> {
     let ch = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let len = line.chars().take_while(|c| *c == ch).count();

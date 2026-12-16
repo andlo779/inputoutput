@@ -747,9 +747,9 @@ pub fn prompt(model: Option<&ModelConfig>, context: Option<&str>) -> String {
 /// `3.2k/32k`, `~3.2k` (estimated, no known limit).
 fn context_label((used, estimated): (u64, bool), limit: Option<u64>) -> String {
     let about = if estimated { "~" } else { "" };
-    let used = short_count(used as usize);
+    let used = short_count(used);
     match limit {
-        Some(limit) => format!("{about}{used}/{}", short_count(limit as usize)),
+        Some(limit) => format!("{about}{used}/{}", short_count(limit)),
         None => format!("{about}{used}"),
     }
 }
@@ -768,7 +768,7 @@ fn context_warning(used: u64, limit: u64, warned: &mut u8) -> Option<String> {
         return None;
     }
     *warned = level;
-    let (used, limit) = (short_count(used as usize), short_count(limit as usize));
+    let (used, limit) = (short_count(used), short_count(limit));
     Some(if level == 100 {
         format!(
             "This conversation uses {used} tokens, more than the model's {limit}: the server \
@@ -1044,7 +1044,7 @@ impl Repl<'_> {
         let before = estimate_tokens(older);
         if before < MIN_COMPACT_TOKENS {
             // Not worth asking the model: the summary wouldn't be shorter.
-            let size = short_count(before);
+            let size = short_count(before as u64);
             return if all {
                 writeln!(
                     out,
@@ -1119,8 +1119,8 @@ impl Repl<'_> {
                 out,
                 "\nThe summary isn't shorter than the messages it would replace \
                  (about {} → {} tokens), so nothing changed.\n",
-                short_count(before),
-                short_count(after)
+                short_count(before as u64),
+                short_count(after as u64)
             );
         }
         session.replace_with_summary(split, &summary, &model.name);
@@ -1128,8 +1128,8 @@ impl Repl<'_> {
         writeln!(
             out,
             "\nCompacted {shown} message{s} into a summary (about {} → {} tokens).\n",
-            short_count(before),
-            short_count(after)
+            short_count(before as u64),
+            short_count(after as u64)
         )
     }
 
@@ -2039,7 +2039,7 @@ fn estimate_tokens(messages: &[Message]) -> usize {
 }
 
 /// `950`, `6.1k`, `12k`.
-fn short_count(n: usize) -> String {
+fn short_count(n: u64) -> String {
     match n {
         0..1000 => n.to_string(),
         1000..10_000 => format!("{:.1}k", n as f64 / 1000.0),

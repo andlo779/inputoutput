@@ -150,8 +150,8 @@ impl InputSource for EditorInput {
             Signal::CtrlC(_) => Ok(Input::Interrupted),
             Signal::CtrlD => Ok(Input::Eof),
             Signal::HostCommand(command) if command == CHOOSE_MODEL => Ok(Input::ChooseModel),
-            // Signal is non-exhaustive; we bind no host commands, so treat
-            // anything else as "nothing typed".
+            // Signal is non-exhaustive, and Ctrl+X is our only host command,
+            // so treat anything else as "nothing typed".
             _ => Ok(Input::Interrupted),
         }
     }
