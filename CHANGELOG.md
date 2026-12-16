@@ -6,6 +6,21 @@ All notable changes to inputoutput. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Conversations are saved automatically after each reply, one file per
+  conversation in `~/.local/share/inputoutput/conversations/`, readable
+  only by you. `/autosave off` turns it off.
+- `/load` continues a saved conversation: choose one of your saved
+  conversations, the last changed first, or give a file. `inputoutput -c`
+  (or `--continue`) starts the chat with the conversation you had last.
+
+### Changed
+
+- `/save` without a file name writes to the conversation's file in the
+  conversations folder (the one auto-save uses), instead of a new file
+  each time. Files there are now readable only by you.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

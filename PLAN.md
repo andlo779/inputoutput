@@ -264,6 +264,43 @@ the date into the system prompt. Order: the foundation, then the tools.
       (`"ask_for_profile": false`); `/profile` any time, pre-filled. Not
       the date: that stays a tool.
 
+### Next ideas (agreed 2026-12-16, before MCP)
+
+Suggested order: `$EDITOR`, then the rest.
+
+- [x] ~~Read from a pipe~~: already existed since v0.1.0 (piped text goes
+      below the one-shot question; without a question, each piped line
+      is one chat message).
+- [x] `/load [file]`: continue a saved conversation. Reads the Markdown
+      back (`save::parse`; works for all earlier saves): `## You` starts
+      a message, the next heading the reply (named by it); in replies and
+      summaries only `## You` ends them, headings in code fences never
+      count. Without a file: choose from the conversations folder, newest
+      first (20); a bare name is looked up there (`.md` optional).
+      `-c/--continue` starts the chat with the newest save (not with a
+      question: usage error). Replaces the current conversation.
+- [x] Auto-save (user: on by default): after each reply (also a stopped
+      one) and `/compact`, the conversation is written to its file in the
+      conversations folder (`Session::file`, 0600 via `xdg::private_file`).
+      Only in a terminal (piped chats leave no files); nothing for an empty
+      chat; `/clear` starts a new file; `/load`/`-c` keep the file if it is
+      in the conversations folder (else a new one). `/save` without a name
+      writes to the same file. `"auto_save": false` / `/autosave off`.
+      Failure: one warning per session. The folder is `Repl::conversations`
+      (from main; tests use temp folders). Later maybe: a limit on how many
+      conversations are kept.
+- [ ] `/edit`: write a long message in `$EDITOR` (like git commit).
+- [ ] `/system`: change the system prompt for this session only.
+- [ ] Ask several models: send the last question to another model
+      (`/ask <model>` or `/compare`) to compare answers.
+- [ ] Images for vision models: `@photo.png` sends the image (OpenAI
+      `image_url` content parts); the terminal shows only the file name.
+- [ ] Read-only built-in tools: read a file, list a folder, limited to
+      the current folder. Maybe not needed once MCP exists.
+- [x] ~~`/copy code`~~: already existed (`/copy code` copies the last
+      code block).
+- [ ] Shell completions for bash, zsh and fish, installed by Homebrew.
+
 ---
 
 ## Acceptance criteria (from the task)

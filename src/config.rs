@@ -86,6 +86,9 @@ pub struct Config {
     /// Show tokens and speed after each answer; `None` means no.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_stats: Option<bool>,
+    /// Save conversations automatically; `None` means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_save: Option<bool>,
     /// Keep the input history across sessions; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_input_history: Option<bool>,
@@ -256,6 +259,11 @@ impl Config {
     /// Whether to show the thinking of reasoning models (default: no).
     pub fn show_thinking(&self) -> bool {
         self.show_thinking.unwrap_or(false)
+    }
+
+    /// Whether to save conversations automatically (default: yes).
+    pub fn auto_save(&self) -> bool {
+        self.auto_save.unwrap_or(true)
     }
 
     /// Whether to keep the input history across sessions (default: yes).

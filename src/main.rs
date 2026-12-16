@@ -23,8 +23,12 @@ use std::process::ExitCode;
 use anyhow::Context;
 
 fn main() -> ExitCode {
-    let (question, model) = match cli::parse(std::env::args_os().skip(1)) {
-        Ok(cli::Action::Run { question, model }) => (question, model),
+    let (question, model, resume) = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(cli::Action::Run {
+            question,
+            model,
+            resume,
+        }) => (question, model, resume),
         Ok(cli::Action::Version) => {
             println!("{}", cli::version());
             return ExitCode::SUCCESS;
@@ -39,7 +43,7 @@ fn main() -> ExitCode {
         }
         Err(problem) => return usage_error(&problem),
     };
-    match run(question, model) {
+    match run(question, model, resume) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -53,7 +57,8 @@ fn usage_error(problem: &str) -> ExitCode {
     ExitCode::from(cli::USAGE_ERROR)
 }
 
-fn run(question: Option<String>, model: Option<String>) -> anyhow::Result<ExitCode> {
+/// `resume`: start the chat with the newest saved conversation.
+fn run(question: Option<String>, model: Option<String>, resume: bool) -> anyhow::Result<ExitCode> {
     let home = config::home_dir()?;
     let mut loaded = config::load_or_create(&home)?;
 
@@ -78,7 +83,7 @@ fn run(question: Option<String>, model: Option<String>) -> anyhow::Result<ExitCo
 
     match question {
         Some(question) => answer(&loaded, &question),
-        None => chat(&loaded).map(|()| ExitCode::SUCCESS),
+        None => chat(&loaded, resume).map(|()| ExitCode::SUCCESS),
     }
 }
 
@@ -130,7 +135,7 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
     }
 }
 
-fn chat(loaded: &config::Loaded) -> anyhow::Result<()> {
+fn chat(loaded: &config::Loaded, resume: bool) -> anyhow::Result<()> {
     let config = &loaded.config;
 
     let mut notices = Vec::new();
@@ -187,6 +192,11 @@ fn chat(loaded: &config::Loaded) -> anyhow::Result<()> {
         color,
         interrupts,
         ui: terminal.then(|| Box::new(wizard::TerminalUi::new()) as Box<dyn wizard::Ui>),
+        resume,
+        conversations: dirs::home_dir().map(|home| {
+            let xdg = std::env::var("XDG_DATA_HOME").ok();
+            save::conversations_dir(&home, xdg.as_deref())
+        }),
     };
     if terminal {
         let file = loaded

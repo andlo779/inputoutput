@@ -63,6 +63,11 @@ pub struct Session {
     limits: std::collections::HashMap<String, Option<u64>>,
     /// The highest warning shown for this conversation (80, 95 or 100 %).
     warned: u8,
+    /// The conversation's file in the conversations folder, once it is
+    /// saved there (auto-save and `/save` keep using it).
+    file: Option<PathBuf>,
+    /// An auto-save failed and the user was told (once per session).
+    autosave_failed: bool,
 }
 
 /// Numbers about a reply, for `/stats`.
@@ -153,6 +158,7 @@ impl Session {
         self.last_typed = None;
         self.context = None;
         self.warned = 0;
+        self.file = None;
     }
 
     /// How full the context is (tokens, estimated?), once known.
@@ -195,6 +201,26 @@ impl Session {
             let start = start.filter(|s| *s >= split)?;
             Some((text, Some(start - split + 2)))
         });
+    }
+
+    /// Continue a saved conversation: it replaces the current one.
+    /// `model` acknowledges a summary (the saved file doesn't have that).
+    pub fn load(&mut self, turns: Vec<save::Turn>, model: &str) {
+        self.clear();
+        for turn in turns {
+            match turn {
+                save::Turn::Summary(text) => {
+                    self.history.extend(summary_exchange(&text, model));
+                }
+                save::Turn::User(text) => self.history.push(Message::new(Role::User, text)),
+                save::Turn::Reply { model, text } => self.history.push(Message {
+                    model: Some(model),
+                    ..Message::new(Role::Assistant, text)
+                }),
+            }
+        }
+        // Until the first reply brings real numbers.
+        self.context = Some((estimate_tokens(&self.history) as u64, true));
     }
 
     /// The next message sent was typed as `typed` (before files were
@@ -508,6 +534,10 @@ pub enum Command {
     Stats(Option<String>),
     /// Save the conversation; optional file name.
     Save(Option<String>),
+    /// Continue a saved conversation; optional file name.
+    Load(Option<String>),
+    /// Save conversations automatically, or not.
+    AutoSave(Option<String>),
     /// Set up or change what models are told about the user.
     Profile,
     /// Summarise the older conversation; optional focus.
@@ -545,6 +575,8 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "format" => Command::Format(arg),
         "stats" => Command::Stats(arg),
         "save" => Command::Save(arg),
+        "load" => Command::Load(arg),
+        "autosave" => Command::AutoSave(arg),
         "profile" => Command::Profile,
         "compact" => Command::Compact(arg),
         "history" => Command::History(arg),
@@ -604,6 +636,16 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/load",
+        description: "continue a saved conversation (choose one, or a file name)",
+        takes_model: false,
+    },
+    CommandInfo {
+        name: "/autosave",
+        description: "save conversations automatically (on/off)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/profile",
         description: "what models are told about you (name, language, …)",
         takes_model: false,
@@ -657,6 +699,8 @@ Commands:
   /retry                send the last message again (to the current model)
   /copy [code]          copy the last reply (or its last code block)
   /save [file]          save the conversation as Markdown
+  /load [file]          continue a saved conversation (choose, or a file)
+  /autosave [on|off]    save conversations automatically
   /profile              what models are told about you (name, language, …)
   /history [on|off|clear]  keep inputs across sessions, or delete them
   /thinking [on|off]    show or hide the thinking of reasoning models
@@ -714,6 +758,15 @@ const HISTORY: Toggle = Toggle {
     states: ("on", "off"),
     get: Config::save_input_history,
     set: |c, v| c.save_input_history = Some(v),
+};
+
+const AUTOSAVE: Toggle = Toggle {
+    command: "/autosave",
+    key: "auto_save",
+    subject: "Auto-save",
+    states: ("on", "off"),
+    get: Config::auto_save,
+    set: |c, v| c.auto_save = Some(v),
 };
 
 const STATS: Toggle = Toggle {
@@ -792,6 +845,11 @@ pub struct Repl<'a> {
     pub interrupts: Interrupts,
     /// Prompts for the wizard; `None` when not running in a terminal.
     pub ui: Option<Box<dyn Ui>>,
+    /// Start with the newest saved conversation (`--continue`).
+    pub resume: bool,
+    /// Where conversations are saved (`/save`, auto-save, `/load`);
+    /// `None` without a home folder.
+    pub conversations: Option<PathBuf>,
 }
 
 impl Repl<'_> {
@@ -805,6 +863,9 @@ impl Repl<'_> {
         // "never" (`/profile` works any time).
         if self.interactive && self.ui.is_some() && self.config.offer_profile() {
             self.wizard(&mut out, Self::offer_profile, None)?;
+        }
+        if self.resume {
+            self.load_latest(&mut session, &mut out)?;
         }
         loop {
             input.set_model_names(&names(&self.config));
@@ -851,7 +912,11 @@ impl Repl<'_> {
                 }
                 Some(Command::Format(what)) => self.toggle(&FORMAT, what.as_deref(), &mut out)?,
                 Some(Command::Stats(what)) => self.toggle(&STATS, what.as_deref(), &mut out)?,
-                Some(Command::Save(file)) => self.save(&session, file.as_deref(), &mut out)?,
+                Some(Command::Save(file)) => self.save(&mut session, file.as_deref(), &mut out)?,
+                Some(Command::AutoSave(what)) => {
+                    self.toggle(&AUTOSAVE, what.as_deref(), &mut out)?
+                }
+                Some(Command::Load(file)) => self.load(&mut session, file.as_deref(), &mut out)?,
                 Some(Command::Profile) => self.wizard(&mut out, Self::profile, None)?,
                 Some(Command::Compact(focus)) => {
                     self.compact(&mut session, focus.as_deref(), &mut out)?
@@ -961,11 +1026,44 @@ impl Repl<'_> {
                     let yellow = console::Style::new().yellow().force_styling(self.color);
                     writeln!(out, "{}", yellow.apply_to(format!("! {warning}")))?;
                 }
-                writeln!(out)
+                writeln!(out)?;
             }
-            Ok(Reply::Cancelled(_)) => writeln!(out, "[reply stopped]\n"),
-            Err(e) => writeln!(out, "error: {e}\n"),
+            // What arrived stays in the conversation, so it is saved too.
+            Ok(Reply::Cancelled(_)) => writeln!(out, "[reply stopped]\n")?,
+            Err(e) => return writeln!(out, "error: {e}\n"),
         }
+        self.autosave(session, out)
+    }
+
+    /// Auto-save: write the conversation to its file in the conversations
+    /// folder (owner-only) after it changed. Only in a terminal, so
+    /// scripts that pipe a conversation in leave no files.
+    fn autosave(&self, session: &mut Session, out: &mut impl Write) -> io::Result<()> {
+        let Some(dir) = self.conversations.as_deref() else {
+            return Ok(());
+        };
+        if !self.interactive || !self.config.auto_save() || session.history.is_empty() {
+            return Ok(());
+        }
+        let now = jiff::ZonedDateTime::now();
+        let path = match &session.file {
+            Some(path) => path.clone(),
+            None => save::unused_path(dir, &save::file_name(&session.history, &now)),
+        };
+        match save::write_private(&path, &save::markdown(&session.history, &now)) {
+            Ok(()) => session.file = Some(path),
+            Err(e) if !session.autosave_failed => {
+                session.autosave_failed = true;
+                let shown = save::shown(&path, dirs::home_dir().as_deref());
+                writeln!(
+                    out,
+                    "! Could not auto-save the conversation to {shown}: {e}\n  \
+                     (/save notes.md saves it somewhere else; /autosave off stops trying)\n"
+                )?;
+            }
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// After a reply in a terminal: find out the active model's context
@@ -1130,7 +1228,8 @@ impl Repl<'_> {
             "\nCompacted {shown} message{s} into a summary (about {} → {} tokens).\n",
             short_count(before as u64),
             short_count(after as u64)
-        )
+        )?;
+        self.autosave(session, out)
     }
 
     /// Replace the last turn with a new reply to the same message.
@@ -1181,11 +1280,12 @@ impl Repl<'_> {
     }
 
     /// Write the conversation to a Markdown file: `file` (relative to the
-    /// current folder; a folder gets a generated name), or a generated
-    /// name in the conversations folder. Never overwrites without asking.
+    /// current folder; a folder gets a generated name), or its file in the
+    /// conversations folder (the one auto-save uses, else a new one).
+    /// Never overwrites another file without asking.
     fn save(
         &mut self,
-        session: &Session,
+        session: &mut Session,
         file: Option<&str>,
         out: &mut impl Write,
     ) -> io::Result<()> {
@@ -1196,25 +1296,35 @@ impl Repl<'_> {
         let home = dirs::home_dir();
         let now = jiff::ZonedDateTime::now();
         let name = save::file_name(history, &now);
-        let (path, create_dir) = match file {
+        let path = match file {
             None => {
-                let Some(home) = home.as_deref() else {
+                let Some(dir) = self.conversations.as_deref() else {
                     return writeln!(
                         out,
                         "error: no home folder found. Give a file name: /save notes.md\n"
                     );
                 };
-                let xdg = std::env::var("XDG_DATA_HOME").ok();
-                let dir = save::conversations_dir(home, xdg.as_deref());
-                (save::unused_path(&dir, &name), true)
+                let path = match &session.file {
+                    Some(path) => path.clone(),
+                    None => save::unused_path(dir, &name),
+                };
+                let shown = save::shown(&path, home.as_deref());
+                return match save::write_private(&path, &save::markdown(history, &now)) {
+                    Ok(()) => {
+                        let saved = saved_line(history, &shown);
+                        session.file = Some(path);
+                        writeln!(out, "{saved}\n")
+                    }
+                    Err(e) => writeln!(out, "error: could not save to {shown}: {e}\n"),
+                };
             }
             Some(file) => {
                 let base = std::env::current_dir().unwrap_or_default();
                 let path = attach::full_path(file, &base, home.as_deref());
                 if path.is_dir() {
-                    (save::unused_path(&path, &name), false)
+                    save::unused_path(&path, &name)
                 } else {
-                    (path, false)
+                    path
                 }
             }
         };
@@ -1232,17 +1342,115 @@ impl Repl<'_> {
             }
         }
 
-        match save::write(&path, &save::markdown(history, &now), create_dir) {
-            Ok(()) => {
-                let turns = history.iter().filter(|m| m.role == Role::User).count();
-                let s = if turns == 1 { "" } else { "s" };
-                writeln!(
-                    out,
-                    "Saved the conversation ({turns} message{s}) to {shown}.\n"
-                )
-            }
+        match std::fs::write(&path, save::markdown(history, &now)) {
+            Ok(()) => writeln!(out, "{}\n", saved_line(history, &shown)),
             Err(e) => writeln!(out, "error: could not save to {shown}: {e}\n"),
         }
+    }
+
+    /// Continue a saved conversation: `file` (a path, or a name in the
+    /// conversations folder), or one chosen from the saved ones.
+    fn load(
+        &mut self,
+        session: &mut Session,
+        file: Option<&str>,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let home = dirs::home_dir();
+        let dir = self.conversations.clone();
+        let path = match file {
+            Some(file) => {
+                let base = std::env::current_dir().unwrap_or_default();
+                let path = attach::full_path(file, &base, home.as_deref());
+                // A name of a saved conversation, with or without `.md`.
+                match &dir {
+                    Some(dir) if !path.exists() && !file.contains('/') => {
+                        [dir.join(file), dir.join(format!("{file}.md"))]
+                            .into_iter()
+                            .find(|p| p.is_file())
+                            .unwrap_or(path)
+                    }
+                    _ => path,
+                }
+            }
+            None => {
+                let files = dir.as_deref().map(save::saved).unwrap_or_default();
+                if files.is_empty() {
+                    return writeln!(
+                        out,
+                        "No saved conversations yet. Save one with /save, or give a \
+                         file: /load notes.md\n"
+                    );
+                }
+                let Some(ui) = self.ui.as_mut() else {
+                    return writeln!(out, "Give a file name: /load notes.md\n");
+                };
+                let files: Vec<PathBuf> = files.into_iter().take(LOAD_CHOICES).collect();
+                let items: Vec<String> = files
+                    .iter()
+                    .map(|f| f.file_stem().unwrap_or_default().to_string_lossy().into())
+                    .collect();
+                self.interrupts.capture();
+                let choice = ui.select("Continue which conversation?", &items, 0);
+                self.interrupts.release();
+                match choice? {
+                    Some(i) => files[i].clone(),
+                    None => return writeln!(out, "Nothing loaded.\n"),
+                }
+            }
+        };
+        self.load_file(session, &path, out)
+    }
+
+    /// `--continue`: load the newest saved conversation.
+    fn load_latest(&mut self, session: &mut Session, out: &mut impl Write) -> io::Result<()> {
+        let dir = self.conversations.as_deref();
+        match dir.map(save::saved).unwrap_or_default().first() {
+            Some(latest) => self.load_file(session, latest, out),
+            None => writeln!(out, "No saved conversations yet; starting a new one.\n"),
+        }
+    }
+
+    fn load_file(
+        &mut self,
+        session: &mut Session,
+        path: &std::path::Path,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let shown = save::shown(path, dirs::home_dir().as_deref());
+        let turns = match std::fs::read_to_string(path) {
+            Ok(text) => save::parse(&text),
+            Err(e) => return writeln!(out, "error: could not read {shown}: {e}\n"),
+        };
+        let turns = match turns {
+            Ok(turns) => turns,
+            Err(problem) => return writeln!(out, "error: could not load {shown}: {problem}.\n"),
+        };
+        let model = self
+            .config
+            .active()
+            .map_or("Assistant", |m| m.name.as_str());
+        session.load(turns, model);
+        // Auto-save continues a file in the conversations folder; one from
+        // elsewhere stays as it is (the conversation gets a new file).
+        session.file = self
+            .conversations
+            .as_deref()
+            .is_some_and(|dir| in_folder(path, dir))
+            .then(|| path.to_path_buf());
+        let history = session.history();
+        let turns = history
+            .iter()
+            .filter(|m| m.role == Role::User && !m.summary)
+            .count();
+        let s = if turns == 1 { "" } else { "s" };
+        let last = history
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User && !m.summary)
+            .map(|m| format!(" Your last message: {}", preview(&m.content)))
+            .unwrap_or_default();
+        writeln!(out, "Continuing {shown} ({turns} message{s}).{last}\n")
     }
 
     /// The input history across sessions: where it is, on/off (saved in
@@ -2060,6 +2268,24 @@ fn preview(text: &str) -> String {
     }
 }
 
+/// Whether `file` is directly in `dir` (also via other paths to them).
+fn in_folder(file: &std::path::Path, dir: &std::path::Path) -> bool {
+    let canonical = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    file.parent()
+        .and_then(canonical)
+        .is_some_and(|parent| Some(parent) == canonical(dir))
+}
+
+/// e.g. `Saved the conversation (2 messages) to ~/chat.md.`
+fn saved_line(history: &[Message], shown: &str) -> String {
+    let turns = history.iter().filter(|m| m.role == Role::User).count();
+    let s = if turns == 1 { "" } else { "s" };
+    format!("Saved the conversation ({turns} message{s}) to {shown}.")
+}
+
+/// How many saved conversations `/load` offers.
+const LOAD_CHOICES: usize = 20;
+
 fn names(config: &Config) -> Vec<String> {
     config.models.iter().map(|m| m.name.clone()).collect()
 }
@@ -2070,6 +2296,7 @@ mod tests {
     use crate::input::PlainInput;
     use crate::test_support::{DONE_EVENT, delta_event, streaming_server};
     use serde_json::Value;
+    use std::path::Path;
     use std::time::Duration;
     use tokio::sync::Notify;
     use wiremock::matchers::method;
@@ -2515,6 +2742,35 @@ mod tests {
     }
 
     #[test]
+    fn loading_replaces_the_conversation() {
+        let mut s = Session::new();
+        s.history.push(Message::new(Role::User, "old"));
+        s.load(
+            vec![
+                save::Turn::Summary("We talked about primes.".into()),
+                save::Turn::User("And 1003?".into()),
+                save::Turn::Reply {
+                    model: "b".into(),
+                    text: "17 × 59.".into(),
+                },
+            ],
+            "a",
+        );
+        let h = s.history();
+        assert_eq!(h.len(), 4);
+        // The summary goes in as /compact makes it, acknowledged by "a".
+        assert!(h[0].summary && h[1].summary);
+        assert_eq!(h[1].model.as_deref(), Some("a"));
+        assert_eq!(h[2].content, "And 1003?");
+        assert_eq!(
+            (h[3].role, h[3].model.as_deref()),
+            (Role::Assistant, Some("b"))
+        );
+        // The prompt shows an estimate until the next reply.
+        assert!(matches!(s.context(), Some((_, true))));
+    }
+
+    #[test]
     fn compact_command_replaces_older_messages() {
         let rt = Runtime::new().unwrap();
         let server = rt.block_on(async {
@@ -2862,6 +3118,8 @@ mod tests {
             color: false,
             interrupts,
             ui: None,
+            resume: false,
+            conversations: None,
         }
     }
 
@@ -2991,6 +3249,24 @@ mod tests {
         }
 
         fn run_as(&self, input: &str, ui: Option<Box<dyn Ui>>, interactive: bool) -> String {
+            self.run_full(input, ui, interactive, None, false)
+        }
+
+        /// With conversations saved in `dir` (auto-save, `/load`); in a
+        /// terminal if `interactive`, starting like `--continue` if `resume`.
+        fn run_saving(&self, input: &str, dir: &Path, interactive: bool, resume: bool) -> String {
+            let ui = Box::new(ScriptedUi::new(Vec::new()));
+            self.run_full(input, Some(ui), interactive, Some(dir), resume)
+        }
+
+        fn run_full(
+            &self,
+            input: &str,
+            ui: Option<Box<dyn Ui>>,
+            interactive: bool,
+            conversations: Option<&Path>,
+            resume: bool,
+        ) -> String {
             let (_tx, interrupts) = Interrupts::manual();
             let mut repl = Repl {
                 rt: &self.rt,
@@ -3001,6 +3277,8 @@ mod tests {
                 color: false,
                 interrupts,
                 ui,
+                resume,
+                conversations: conversations.map(Path::to_path_buf),
             };
             let mut out = Vec::new();
             repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
@@ -3166,6 +3444,8 @@ mod tests {
             color: false,
             interrupts,
             ui: Some(Box::new(ScriptedUi::new([A::Yes]))),
+            resume: false,
+            conversations: None,
         };
         // The file gets broken by hand while the app runs.
         std::fs::write(&fx.path, "{ broken").unwrap();
@@ -3315,6 +3595,175 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(names[0].ends_with("-is-1001-prime.md"), "{names:?}");
+    }
+
+    #[test]
+    fn load_continues_a_saved_conversation() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&format!(
+            r#"{{"active_model": "a", "models": [{{"name": "a", "base_url": "{}", "model": "m"}}]}}"#,
+            server.uri()
+        ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("chat.md");
+        let other = dir.path().join("notes.md");
+        std::fs::write(&other, "# Shopping\n\n- milk\n").unwrap();
+        let input = format!(
+            "Is 1001 prime?\n/save {f}\n/clear\n/load {f}\nAnd 1003?\n\
+             /load {missing}\n/load {o}\nstill here\n",
+            f = file.display(),
+            o = other.display(),
+            missing = dir.path().join("nope.md").display(),
+        );
+        let out = fx.run_plain(&input);
+        assert!(
+            out.contains(&format!(
+                "Continuing {} (1 message). Your last message: Is 1001 prime?",
+                file.display()
+            )),
+            "{out}"
+        );
+        // The model got the loaded messages: 1001?, its reply, 1003?.
+        assert!(out.contains("reply 3"), "{out}");
+        assert!(out.contains("error: could not read"), "{out}");
+        assert!(
+            out.contains("doesn't look like a conversation saved with /save"),
+            "{out}"
+        );
+        // A failed load keeps the conversation: 4 messages + "still here".
+        assert!(out.contains("reply 5"), "{out}");
+    }
+
+    /// A config with model "a" at `uri` that doesn't offer the profile.
+    fn saving_config(uri: &str) -> String {
+        format!(
+            r#"{{"active_model": "a", "ask_for_profile": false, "models": [{{"name": "a", "base_url": "{uri}", "model": "m"}}]}}"#
+        )
+    }
+
+    /// The files in `dir`, sorted, with their text.
+    fn files(dir: &Path) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|e| e.unwrap().path())
+                    .map(|p| {
+                        let text = std::fs::read_to_string(&p).unwrap();
+                        (p.file_name().unwrap().to_string_lossy().into(), text)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn autosave_keeps_each_conversation_in_one_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&saving_config(&server.uri()));
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path().join("conversations");
+        // Commands alone don't make a file.
+        fx.run_saving("/models\n", &dir, true, false);
+        assert!(!dir.exists());
+
+        let out = fx.run_saving(
+            "Is 1001 prime?\nAnd 1003?\n/save\n/clear\nWhat is a monad?\n",
+            &dir,
+            true,
+            false,
+        );
+        let saved = files(&dir);
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        let (first, monad) = if saved[0].0.ends_with("-is-1001-prime.md") {
+            (&saved[0], &saved[1])
+        } else {
+            (&saved[1], &saved[0])
+        };
+        assert!(first.0.ends_with("-is-1001-prime.md"), "{saved:?}");
+        assert!(
+            first
+                .1
+                .ends_with("## You\n\nAnd 1003?\n\n## a\n\nreply 3\n"),
+            "{}",
+            first.1
+        );
+        assert!(monad.0.ends_with("-what-is-a-monad.md"), "{saved:?}");
+        // /save without a name used the auto-saved file.
+        assert!(
+            out.contains(&format!(
+                "Saved the conversation (2 messages) to {}.",
+                dir.join(&first.0).display()
+            )),
+            "{out}"
+        );
+        // Only the user can read them, as they hold all that was written.
+        let mode = std::fs::metadata(dir.join(&first.0))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn autosave_can_be_turned_off_and_skips_scripts() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&saving_config(&server.uri()));
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path().join("conversations");
+        // Piped in (no terminal): nothing is written.
+        fx.run_saving("hi\n", &dir, false, false);
+        assert!(!dir.exists());
+
+        let out = fx.run_saving("/autosave\n/autosave off\nhi\n", &dir, true, false);
+        assert!(
+            out.contains("Auto-save is on. Change it with /autosave off."),
+            "{out}"
+        );
+        assert!(out.contains("Auto-save is now off."), "{out}");
+        assert!(fx.text().contains(r#""auto_save": false"#), "{}", fx.text());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn continuing_updates_the_same_file() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&saving_config(&server.uri()));
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path().join("conversations");
+        fx.run_saving("Is 1001 prime?\n", &dir, true, false);
+        let name = files(&dir)[0].0.clone();
+
+        // --continue: the next reply goes into the same file.
+        let out = fx.run_saving("And 1003?\n", &dir, true, true);
+        assert!(out.contains("Continuing "), "{out}");
+        let saved = files(&dir);
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(
+            saved[0]
+                .1
+                .ends_with("## You\n\nAnd 1003?\n\n## a\n\nreply 3\n")
+        );
+
+        // A file from elsewhere is never changed: the continuation gets a
+        // new file in the conversations folder.
+        let outside = home.path().join("notes.md");
+        std::fs::copy(dir.join(&name), &outside).unwrap();
+        let before = std::fs::read_to_string(&outside).unwrap();
+        fx.run_saving(
+            &format!("/load {}\nAnd 1007?\n", outside.display()),
+            &dir,
+            true,
+            false,
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
+        assert_eq!(files(&dir).len(), 2);
     }
 
     #[test]

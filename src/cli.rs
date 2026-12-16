@@ -11,6 +11,8 @@ pub enum Action {
         question: Option<String>,
         /// Use this model for this run only (`-m NAME`).
         model: Option<String>,
+        /// Start the chat with the newest saved conversation (`-c`).
+        resume: bool,
     },
     Help,
     Version,
@@ -28,6 +30,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String>
     let mut version = false;
     let mut problem = None;
     let mut model = None;
+    let mut resume = false;
     let mut words: Vec<String> = Vec::new();
     let mut only_words = false;
     let mut args = args.into_iter().peekable();
@@ -47,6 +50,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String>
             "-h" | "--help" => return Ok(Action::Help),
             "-V" | "--version" => version = true,
             "--" => only_words = true,
+            "-c" | "--continue" => resume = true,
             "-m" | "--model" => {
                 // An option can't be the value: `-m -V` lacks a name.
                 let value = args
@@ -89,7 +93,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String>
         }
         Some(joined)
     };
-    Ok(Action::Run { question, model })
+    if resume && question.is_some() {
+        return Err("--continue starts the chat; it can't be used with a question".into());
+    }
+    Ok(Action::Run {
+        question,
+        model,
+        resume,
+    })
 }
 
 pub fn version() -> String {
@@ -116,6 +127,7 @@ printed and the program exits; text piped in is added below the question:
 
 Options:
   -m, --model <NAME>  Use this model (a name from the config) for this run
+  -c, --continue      Continue the last saved conversation (from /save)
   -h, --help          Show this help and exit
   -V, --version       Show the version and exit
 
@@ -145,7 +157,25 @@ mod tests {
         Ok(Action::Run {
             question: question.map(str::to_string),
             model: model.map(str::to_string),
+            resume: false,
         })
+    }
+
+    #[test]
+    fn continue_starts_the_chat_with_the_last_save() {
+        let resumed = |model: Option<&str>| {
+            Ok(Action::Run {
+                question: None,
+                model: model.map(str::to_string),
+                resume: true,
+            })
+        };
+        assert_eq!(parse_strs(&["-c"]), resumed(None));
+        assert_eq!(parse_strs(&["--continue", "-m", "x"]), resumed(Some("x")));
+        assert_eq!(
+            parse_strs(&["-c", "and then?"]),
+            Err("--continue starts the chat; it can't be used with a question".into())
+        );
     }
 
     #[test]
@@ -212,6 +242,7 @@ mod tests {
         assert!(text.starts_with(&version()));
         assert!(text.contains("Config file: /home/me/.config/inputoutput/config.jsonc"));
         assert!(text.contains("-m, --model <NAME>"));
+        assert!(text.contains("-c, --continue"));
         assert!(text.contains("git diff | inputoutput"));
         assert!(help(None).contains("~/.config/inputoutput/config.jsonc"));
     }

@@ -163,6 +163,7 @@ These settings sit next to `active_model` instead of in a model entry:
 | `show_thinking` | `false` | Show the thinking of reasoning models. `/thinking on` / `off` changes it. |
 | `format_replies` | `true` | Format Markdown in replies. `/format on` / `off` changes it. |
 | `show_stats` | `false` | Show tokens and speed after each answer. `/stats on` / `off` changes it. |
+| `auto_save` | `true` | Save each conversation automatically. `/autosave on` / `off` changes it. |
 | `save_input_history` | `true` | Keep your inputs across sessions. `/history on` / `off` changes it. |
 | `profile` | none | What models are told about you; set up with `/profile` (see below). |
 | `ask_for_profile` | `true` | `false` after you chose "don't ask again" for the profile question at startup. |
@@ -183,6 +184,7 @@ Changes made by hand are read on the next start. Changes made in the app
 inputoutput                    # start the chat
 inputoutput "What is a monad?" # answer one question and exit (see below)
 inputoutput -m local           # or --model: use another model for this run
+inputoutput -c                 # or --continue: continue the last saved conversation
 inputoutput --version          # or -V: print the version
 inputoutput --help             # or -h: options and where the config file is
 ```
@@ -241,6 +243,8 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/retry` | Send your last message again and replace the answer. Uses the current model, so `/model other` then `/retry` compares models. |
 | `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
 | `/save [file]` | Save the conversation as a Markdown file (see below). |
+| `/load [file]` | Continue a saved conversation: choose one, or give a file (see below). |
+| `/autosave [on\|off]` | Save conversations automatically, or not (saved in the config). |
 | `/profile` | Set up or change what models are told about you (see below). |
 | `/history [on\|off\|clear]` | Keep your inputs across sessions, or only for this one; `clear` deletes them (see below). |
 | `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
@@ -422,24 +426,48 @@ hides the line again.
 
 ### Saving conversations
 
-The conversation is kept in memory only, until you save it:
+Conversations are saved automatically, after each reply, to
+`~/.local/share/inputoutput/conversations/`. Each conversation has one file,
+named from the date, time and your first message, e.g.
+`2026-12-16-1430-is-1001-prime.md`; `/clear` starts a new one. If
+`XDG_DATA_HOME` is set, the folder is `$XDG_DATA_HOME/inputoutput/conversations/`
+(the [XDG standard](https://specifications.freedesktop.org/basedir-spec/latest/)
+for data an app creates; the config folder is only for settings). Only you
+can read the files, as they hold everything you wrote. Nothing is saved for
+a chat without messages, or when the input is piped in (scripts).
 
-- `/save` writes it to `~/.local/share/inputoutput/conversations/` with a
-  name from the date, time and your first message, e.g.
-  `2026-12-16-1430-is-1001-prime.md`. If `XDG_DATA_HOME` is set, the folder
-  is `$XDG_DATA_HOME/inputoutput/conversations/` (the
-  [XDG standard](https://specifications.freedesktop.org/basedir-spec/latest/)
-  for data an app creates; the config folder is only for settings).
+`/autosave off` turns that off (saved in the config); then a conversation
+is kept in memory only, until you save it:
+
+- `/save` writes it to the conversations folder (to the same file as
+  auto-save, so there are no copies).
 - `/save notes.md` writes to that file, relative to the folder you started
   the app in (`~/` works too). Give a folder and the file gets a generated
   name inside it.
 
-An existing file is never replaced without asking (and with piped input
-not at all). The file is Markdown: the first message as title, when it was
+`/save notes.md` never replaces an existing file without asking (and with
+piped input not at all). The file is Markdown: the first message as title, when it was
 saved, then each turn under "You" or the model's name. Your messages are
 saved as you typed them: files you attached with `@` were sent to the
 model, but their contents aren't copied into the saved file. The thinking
 of reasoning models isn't saved either.
+
+To continue a saved conversation:
+
+- `/load` lists your saved conversations, the last changed first, to
+  choose one.
+- `/load notes.md` loads a file (a path, or a name from the conversations
+  folder; `.md` can be left out).
+- `inputoutput -c` (or `--continue`) starts the chat with the conversation
+  you had last.
+
+The loaded conversation replaces the current one and goes to the model with
+your next message, whichever model is active. Auto-save continues the same
+file; a file from outside the conversations folder is never changed (the
+continued conversation gets a new file). Files you attached with `@`
+aren't in the saved file, so attach them again if the model needs them.
+Any Markdown file in the same format can be loaded, so you can also edit a
+saved conversation before you continue it.
 
 ### Reasoning models
 
