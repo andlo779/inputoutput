@@ -194,18 +194,20 @@ the date into the system prompt. Order: the foundation, then the tools.
 - [ ] Tool 1, date and time: local date, weekday, time and time zone (IANA
       name and UTC offset) from the computer, no arguments. Probably the
       `jiff` crate for time zones.
-- [ ] Tool 2, location: the user's location from a config setting (e.g.
-      `"location": "Stockholm, Sweden"`). No automatic detection (that would
-      send the IP address to a lookup service). Without the setting the tool
-      isn't offered, or it answers that the location is unknown.
-- [ ] The user's name, if the user wants the model to know it: opt-in only,
-      from a config setting (e.g. `"user_name": "..."`), never guessed from
-      the system (login name, git config). Decide with the user how it
-      reaches the model: as a tool like location (the model asks when it
-      needs it; only with tool support), or as a line in the system prompt
-      (always known, works with every model, but sent with every request).
-      Could later grow into a small "about me" profile (name, location,
-      language) shared by both.
+- [x] ~~Tool 2, location~~, replaced by the profile below: location alone
+      only lets a model guess the user's habits.
+- [x] User profile (the user's design; triggered by "days until
+      Christmas": the model assumed the 25th, Sweden celebrates on the
+      24th). `"profile"` in the config: name, language for answers,
+      region (country), units (metric / US / UK) and free text "about".
+      Sent in the system prompt (static, so local servers' cache is
+      unaffected; works without tool support) after the model's own
+      prompt, as "About the user: …" (`Config::request_model`), in chat
+      and one-shot mode. Per model `"share_profile": false` excludes it
+      (asked in `/add-model` / `/edit-model` when a profile exists).
+      Offered once at startup in a terminal: Yes / Not now / Never
+      (`"ask_for_profile": false`); `/profile` any time, pre-filled. Not
+      the date: that stays a tool.
 
 ---
 
