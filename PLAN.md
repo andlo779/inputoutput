@@ -114,8 +114,14 @@ the Homebrew tap once `--version` exists.
 - [ ] Formatted replies: render Markdown while streaming (bold, lists, code
       blocks with syntax colours). Printed lines can't change, so render line by
       line.
-- [ ] Show the "thinking" of reasoning models (DeepSeek-R1, Qwen3, ...)
-      separately, e.g. greyed out, or hide it with a setting.
+- [x] Show the "thinking" of reasoning models (DeepSeek-R1, Qwen3, ...):
+      hidden by default (the user's choice after trying it); with
+      `/thinking on` / `"show_thinking": true` (saved) dimmed with a `│`
+      margin before the answer.
+      Recognises `reasoning_content`, `reasoning` and `<think>` tags
+      (`src/think.rs`); the thinking is never kept in the history, copied
+      or printed in one-shot mode. Not handled: output with only a closing
+      `</think>` (template put the opening tag in the prompt).
 - [ ] `/save [file]`: write the conversation to a Markdown file (opt-in; history
       stays session-only otherwise).
 - [x] Homebrew tap: repo `andlo779/homebrew-tap` (one tap for all tools)
