@@ -106,16 +106,19 @@ the Homebrew tap once `--version` exists.
       quotes for spaces, `~/`, trailing punctuation ignored, Tab completes
       paths, text files up to 1 MB; a bad mention sends nothing. Also in
       one-shot mode (`src/attach.rs`).
-- [ ] Input history across sessions: keep what the user typed (not the
-      replies) so Up/Down and Ctrl+R find inputs from earlier sessions, like
-      a shell's history. XDG state folder: `$XDG_STATE_HOME/inputoutput/history`
-      (default `~/.local/state/inputoutput/history`), 0600 permissions;
-      reedline's `FileBackedHistory` can write the file (keeps the last
-      500). The user wants it; decide with them whether it's on by default
-      and the setting to turn it off (everything typed, including pasted
-      secrets, lands on disk). Changes the original "session only" decision
-      for input history; the conversation itself stays session-only unless
-      `/save`d.
+- [x] Input history across sessions (on by default with a setting to turn
+      off, the user's choice): reedline's `FileBackedHistory` in
+      `$XDG_STATE_HOME/inputoutput/history` (default
+      `~/.local/state/...`), 1000 entries by default (`history_size`,
+      1 to 1,000,000, read at startup), file 0600 / folder 0700
+      (`xdg::private_file`; reedline writes in place, so the mode stays).
+      `/history` shows the file, `/history on|off` saves
+      `save_input_history` and switches right away (the editor's history is
+      swapped; Up keeps this session's inputs), `/history clear` empties
+      memory and file. A file that can't be used falls back to
+      session-only with a notice. Changes the original "session only"
+      decision for input history; conversations stay session-only unless
+      `/save`d. API keys never land there (own hidden prompt).
 - [x] Keyboard shortcut for the model picker: Ctrl+X (the user's choice).
       reedline reports it as a host command (`Input::ChooseModel`); the
       picker runs and the typed text stays in the editor. Chosen because it
@@ -195,6 +198,14 @@ the date into the system prompt. Order: the foundation, then the tools.
       `"location": "Stockholm, Sweden"`). No automatic detection (that would
       send the IP address to a lookup service). Without the setting the tool
       isn't offered, or it answers that the location is unknown.
+- [ ] The user's name, if the user wants the model to know it: opt-in only,
+      from a config setting (e.g. `"user_name": "..."`), never guessed from
+      the system (login name, git config). Decide with the user how it
+      reaches the model: as a tool like location (the model asks when it
+      needs it; only with tool support), or as a line in the system prompt
+      (always known, works with every model, but sent with every request).
+      Could later grow into a small "about me" profile (name, location,
+      language) shared by both.
 
 ---
 
