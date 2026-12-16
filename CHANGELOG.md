@@ -10,6 +10,8 @@ All notable changes to inputoutput. The format follows
 
 - Syntax colours in code blocks for about 220 languages. They use your
   terminal theme's colours, so they suit light and dark themes.
+- Ctrl+X opens the model picker; the text you are typing stays in the
+  input.
 - `/save` writes the conversation to a Markdown file, by default in
   `~/.local/share/inputoutput/conversations/` (XDG data folder); `/save
   notes.md` picks the file. Existing files are never replaced without

@@ -410,6 +410,7 @@ Keys:
   Shift+Enter           new line (terminals with the kitty keyboard protocol)
   Alt+Enter, Ctrl+J     new line (every terminal)
   \\ then Enter          continue on the next line
+  Ctrl+X                choose the model (keeps what you typed)
   Tab                   complete commands, model names and @paths
   Up / Down             move between lines, recall earlier inputs
   Ctrl+C                stop the current reply / clear the input / cancel a wizard";
@@ -480,6 +481,12 @@ impl Repl<'_> {
                 Input::Text(text) => text,
                 Input::Interrupted => continue,
                 Input::Eof => return Ok(()),
+                Input::ChooseModel => {
+                    // The text typed so far waits in the editor.
+                    writeln!(out)?;
+                    self.wizard(&mut out, Self::choose_model, None)?;
+                    continue;
+                }
             };
             let text = text.trim();
             if text.is_empty() {

@@ -18,7 +18,7 @@ Blinking cursor waits,
 ```
 
 - Several models in one config file; one is active and always shown in the
-  prompt. Switch with `/model` without losing the conversation.
+  prompt. Switch with `/model` or Ctrl+X without losing the conversation.
 - Add, change and remove models from inside the app, or edit the config file
   by hand. Comments in the file are kept when the app saves it.
 - Replies are formatted: headings, **bold**, *italic*, lists, quotes,
@@ -248,6 +248,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | Shift+Enter | New line (terminals with the kitty keyboard protocol, see below) |
 | Alt+Enter, Ctrl+J | New line (every terminal) |
 | `\` at the end of a line, then Enter | Continue on the next line |
+| Ctrl+X | Choose the model; what you typed stays in the input |
 | Tab, Shift+Tab | Complete commands, model names and `@` paths, move through the choices |
 | Up / Down | Move between lines; at the first/last line, recall earlier inputs |
 | Ctrl+C | Stop the reply / clear the input / cancel a wizard |

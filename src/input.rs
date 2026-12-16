@@ -9,7 +9,7 @@
 //! Pasted text (bracketed paste) is inserted as a whole and never submitted
 //! halfway. Up/Down move between lines and, at the first/last line, recall
 //! earlier inputs from this session. Tab completes slash commands, model
-//! names and `@` file paths.
+//! names and `@` file paths. Ctrl+X opens the model picker.
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
@@ -38,7 +38,13 @@ pub enum Input {
     Interrupted,
     /// Ctrl+D on an empty line, or end of input.
     Eof,
+    /// Ctrl+X: choose the model. The text typed so far stays in the
+    /// editor for the next read.
+    ChooseModel,
 }
+
+/// What reedline reports for Ctrl+X.
+const CHOOSE_MODEL: &str = "choose-model";
 
 pub trait InputSource {
     /// Show `prompt` and read the next input. `out` is used by sources that
@@ -104,6 +110,7 @@ impl InputSource for EditorInput {
             Signal::Success(text) => Ok(Input::Text(join_continuations(&text))),
             Signal::CtrlC(_) => Ok(Input::Interrupted),
             Signal::CtrlD => Ok(Input::Eof),
+            Signal::HostCommand(command) if command == CHOOSE_MODEL => Ok(Input::ChooseModel),
             // Signal is non-exhaustive; we bind no host commands, so treat
             // anything else as "nothing typed".
             _ => Ok(Input::Interrupted),
@@ -235,6 +242,13 @@ pub fn keybindings() -> Keybindings {
         KeyModifiers::SHIFT,
         KeyCode::BackTab,
         ReedlineEvent::MenuPrevious,
+    );
+    // Ctrl+X opens the model picker. A key reedline leaves unused, that
+    // works in every terminal without setup.
+    kb.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('x'),
+        ReedlineEvent::ExecuteHostCommand(CHOOSE_MODEL.to_string()),
     );
     let newline = || ReedlineEvent::Edit(vec![EditCommand::InsertNewline]);
     kb.add_binding(KeyModifiers::SHIFT, KeyCode::Enter, newline());
@@ -428,6 +442,31 @@ mod tests {
         assert!(s("a@s").is_empty());
         assert!(s("@src/main.rs and").is_empty());
         assert!(s("@\"my notes.txt\" a").is_empty());
+    }
+
+    #[test]
+    fn ctrl_x_opens_the_model_picker() {
+        let kb = keybindings();
+        assert_eq!(
+            kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('x')),
+            Some(ReedlineEvent::ExecuteHostCommand(CHOOSE_MODEL.into()))
+        );
+        // Nothing else changed: reedline's own keys keep their meaning.
+        let defaults = reedline::default_emacs_keybindings();
+        assert_eq!(
+            defaults.find_binding(KeyModifiers::CONTROL, KeyCode::Char('x')),
+            None,
+            "Ctrl+X was free"
+        );
+        for c in ['m', 'o', 'w', 'k'] {
+            for m in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+                assert_eq!(
+                    kb.find_binding(m, KeyCode::Char(c)),
+                    defaults.find_binding(m, KeyCode::Char(c)),
+                    "{m:?}+{c}"
+                );
+            }
+        }
     }
 
     #[test]
