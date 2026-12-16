@@ -197,6 +197,7 @@ fn chat(loaded: &config::Loaded, resume: bool) -> anyhow::Result<()> {
             let xdg = std::env::var("XDG_DATA_HOME").ok();
             save::conversations_dir(&home, xdg.as_deref())
         }),
+        env_editor: input::env_editor(),
     };
     if terminal {
         let file = loaded

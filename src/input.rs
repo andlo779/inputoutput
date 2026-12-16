@@ -10,11 +10,13 @@
 //! halfway. Up/Down move between lines and, at the first/last line, recall
 //! earlier inputs (kept across sessions in a history file, unless turned
 //! off). Tab completes slash commands, model
-//! names and `@` file paths. Ctrl+X opens the model picker.
+//! names and `@` file paths. Ctrl+X opens the model picker. Ctrl+O (and
+//! `/edit`) opens the input in the user's editor.
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use reedline::{
@@ -39,10 +41,15 @@ pub enum Input {
     /// Ctrl+X: choose the model. The text typed so far stays in the
     /// editor for the next read.
     ChooseModel,
+    /// Ctrl+O: write the message in the user's editor, starting with the
+    /// text typed so far (it stays in the input line).
+    EditMessage,
 }
 
 /// What reedline reports for Ctrl+X.
 const CHOOSE_MODEL: &str = "choose-model";
+/// What reedline reports for Ctrl+O.
+const EDIT_MESSAGE: &str = "edit-message";
 
 pub trait InputSource {
     /// Show `prompt` and read the next input. `out` is used by sources that
@@ -62,6 +69,87 @@ pub trait InputSource {
     fn clear_history(&mut self) -> io::Result<()> {
         Ok(())
     }
+
+    /// Let the user write a message in `editor` (a command for `sh`),
+    /// starting from `initial`, or from the input line if `None`; what
+    /// they wrote waits in the input line for the next read and is
+    /// returned. Only in a terminal.
+    fn edit(&mut self, _initial: Option<&str>, _editor: &str) -> io::Result<String> {
+        Err(io::Error::other(crate::chat::NeedsTerminal))
+    }
+}
+
+/// Editors offered when the user's editor isn't known.
+const KNOWN_EDITORS: [&str; 7] = ["vi", "vim", "nvim", "nano", "emacs", "micro", "hx"];
+
+/// The user's editor from the environment, as git reads it: `$VISUAL`,
+/// else `$EDITOR`. `None` if neither is set.
+pub fn env_editor() -> Option<String> {
+    let var = |name| std::env::var(name).ok();
+    first_set([var("VISUAL"), var("EDITOR")])
+}
+
+/// The first value that is set and not blank.
+fn first_set(values: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    values
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
+}
+
+/// The known editors that are installed, to choose from.
+pub fn installed_editors() -> Vec<&'static str> {
+    KNOWN_EDITORS
+        .into_iter()
+        .filter(|name| installed(name))
+        .collect()
+}
+
+/// Whether `program` is an executable file in a folder on `$PATH`.
+fn installed(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        std::fs::metadata(dir.join(program))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// `editor` run by `sh` with the arguments added later after it, so
+/// values with options (`code --wait`) work.
+fn shell_command(editor: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(format!("{editor} \"$@\"")).arg("sh");
+    command
+}
+
+/// Write `initial` to `file`, open it in `name` (the editor command) and
+/// return what is in it afterwards (without trailing white space). An
+/// editor that fails (e.g. vim's `:cq`) changes nothing.
+fn edit_file(file: &Path, initial: &str, name: &str) -> io::Result<String> {
+    crate::xdg::private_file(file)?;
+    std::fs::write(file, initial)?;
+    let status = shell_command(name)
+        .arg(file)
+        .status()
+        .map_err(|e| io::Error::other(format!("could not start the editor ({name}): {e}")))?;
+    // `sh` exits with 127 when it can't find the program.
+    if status.code() == Some(127) {
+        return Err(io::Error::other(format!(
+            "could not find the editor \"{name}\". Set the one you use in your \
+             shell, e.g. export EDITOR=nano (or vim, nvim, \"code --wait\"), or \
+             change \"editor\" in the config"
+        )));
+    }
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "the editor ({name}) quit with an error, so nothing changed"
+        )));
+    }
+    let text = std::fs::read_to_string(file)?;
+    Ok(text.trim_end().to_string())
 }
 
 /// Plain line reader (one line per input) for non-terminal input.
@@ -88,6 +176,16 @@ pub struct EditorInput {
     history_file: Option<PathBuf>,
     /// How many inputs the history keeps (the oldest go first).
     history_size: usize,
+    /// Where messages are written with the editor (`/edit`, Ctrl+O).
+    message_file: Option<PathBuf>,
+}
+
+impl Drop for EditorInput {
+    fn drop(&mut self) {
+        if let Some(file) = &self.message_file {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 /// An input history of `size` entries kept in `file` (created
@@ -124,11 +222,14 @@ impl EditorInput {
             .with_history(Box::new(history))
             .use_bracketed_paste(true)
             .use_kitty_keyboard_enhancement(true);
+        // Created (owner-only) when first used.
+        let message_file = crate::xdg::message_file();
         Ok(Self {
             editor,
             model_names,
             history_file,
             history_size,
+            message_file,
         })
     }
 
@@ -150,10 +251,27 @@ impl InputSource for EditorInput {
             Signal::CtrlC(_) => Ok(Input::Interrupted),
             Signal::CtrlD => Ok(Input::Eof),
             Signal::HostCommand(command) if command == CHOOSE_MODEL => Ok(Input::ChooseModel),
-            // Signal is non-exhaustive, and Ctrl+X is our only host command,
-            // so treat anything else as "nothing typed".
+            Signal::HostCommand(command) if command == EDIT_MESSAGE => Ok(Input::EditMessage),
+            // Signal is non-exhaustive, and those are our only host
+            // commands, so treat anything else as "nothing typed".
             _ => Ok(Input::Interrupted),
         }
+    }
+
+    fn edit(&mut self, initial: Option<&str>, editor: &str) -> io::Result<String> {
+        let Some(file) = &self.message_file else {
+            return Err(io::Error::other(
+                "no folder for the message file (no home folder found)",
+            ));
+        };
+        let initial = initial.map_or_else(
+            || self.editor.current_buffer_contents().to_string(),
+            str::to_string,
+        );
+        let text = edit_file(file, &initial, editor)?;
+        self.editor
+            .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(text.clone())]);
+        Ok(text)
     }
 
     fn set_model_names(&mut self, names: &[String]) {
@@ -324,6 +442,13 @@ pub fn keybindings() -> Keybindings {
         KeyCode::Char('x'),
         ReedlineEvent::ExecuteHostCommand(CHOOSE_MODEL.to_string()),
     );
+    // Ctrl+O is reedline's own key for "open the input in an editor"; it
+    // goes through the app, which knows (or asks) the user's editor.
+    kb.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('o'),
+        ReedlineEvent::ExecuteHostCommand(EDIT_MESSAGE.to_string()),
+    );
     let newline = || ReedlineEvent::Edit(vec![EditCommand::InsertNewline]);
     kb.add_binding(KeyModifiers::SHIFT, KeyCode::Enter, newline());
     kb.add_binding(KeyModifiers::ALT, KeyCode::Enter, newline());
@@ -382,6 +507,51 @@ impl Prompt for ChatPrompt<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_editor_is_chosen_like_git_does() {
+        let some = |v: &str| Some(v.to_string());
+        assert_eq!(
+            first_set([some("code --wait"), some("nano")]),
+            some("code --wait")
+        );
+        assert_eq!(first_set([None, some("nvim")]), some("nvim"));
+        assert_eq!(first_set([some(" "), some("nvim")]), some("nvim"));
+        assert_eq!(first_set([None, None]), None);
+        assert!(installed("sh"));
+        assert!(!installed("no-such-editor-here"));
+        let found = installed_editors();
+        assert!(found.iter().all(|e| KNOWN_EDITORS.contains(e)), "{found:?}");
+    }
+
+    #[test]
+    fn editing_a_message_in_a_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // In a folder that doesn't exist yet, like the state folder.
+        let file = dir.path().join("state/message.md");
+        // An "editor" that adds a line, with options before the file.
+        let appender = r#"sh -c 'printf "\nmore\n\n" >> "$1"' sh"#;
+        let text = edit_file(&file, "start", appender).unwrap();
+        assert_eq!(text, "start\nmore");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // An editor that fails (vim's :cq) or doesn't exist changes nothing.
+        let failing = edit_file(&file, "x", "false").unwrap_err();
+        assert!(
+            failing.to_string().contains("quit with an error"),
+            "{failing}"
+        );
+        let missing = edit_file(&file, "x", "no-such-editor-here")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("could not find the editor \"no-such-editor-here\"")
+                && missing.contains("export EDITOR="),
+            "{missing}"
+        );
+    }
 
     #[test]
     fn plain_input_reads_lines_and_eof() {
@@ -451,7 +621,14 @@ mod tests {
     #[test]
     fn completes_command_names() {
         let s = |line: &str| values(suggest(line, line.len(), &names()));
-        assert_eq!(s("/ed"), [("/edit-model".into(), 0, 3, true)]);
+        assert_eq!(s("/edit-"), [("/edit-model".into(), 0, 6, true)]);
+        assert_eq!(
+            s("/ed"),
+            [
+                ("/edit-model".into(), 0, 3, true),
+                ("/edit".into(), 0, 3, false)
+            ]
+        );
         assert_eq!(s("/cl"), [("/clear".into(), 0, 3, false)]);
         let all = s("/");
         assert_eq!(all.len(), COMMANDS.len());
@@ -491,10 +668,10 @@ mod tests {
     #[test]
     fn completion_uses_text_before_cursor_only() {
         let line = "/edit-model llama3.1";
-        // Cursor after "/ed".
+        // Cursor after "/edit-".
         assert_eq!(
-            values(suggest(line, 3, &names())),
-            [("/edit-model".into(), 0, 3, true)]
+            values(suggest(line, 6, &names())),
+            [("/edit-model".into(), 0, 6, true)]
         );
         // Position inside a multi-byte character is ignored safely.
         assert!(suggest("/é", 2, &names()).is_empty());
@@ -595,7 +772,17 @@ mod tests {
             None,
             "Ctrl+X was free"
         );
-        for c in ['m', 'o', 'w', 'k'] {
+        // Ctrl+O keeps its meaning (reedline's "open in editor"), through
+        // the app so it uses the same editor as /edit.
+        assert_eq!(
+            defaults.find_binding(KeyModifiers::CONTROL, KeyCode::Char('o')),
+            Some(ReedlineEvent::OpenEditor)
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('o')),
+            Some(ReedlineEvent::ExecuteHostCommand(EDIT_MESSAGE.into()))
+        );
+        for c in ['m', 'w', 'k'] {
             for m in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
                 assert_eq!(
                     kb.find_binding(m, KeyCode::Char(c)),

@@ -11,6 +11,10 @@ All notable changes to inputoutput. The format follows
 - Conversations are saved automatically after each reply, one file per
   conversation in `~/.local/share/inputoutput/conversations/`, readable
   only by you. `/autosave off` turns it off.
+- `/edit` and Ctrl+O write a message in your editor (`$VISUAL` or
+  `$EDITOR`, like `git commit`). If neither is set, the app asks once
+  which editor to use and saves it in the config. The text then waits in
+  the input line, so you can check it before Enter sends it.
 - `/load` continues a saved conversation: choose one of your saved
   conversations, the last changed first, or give a file. `inputoutput -c`
   (or `--continue`) starts the chat with the conversation you had last.

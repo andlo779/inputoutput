@@ -86,6 +86,10 @@ pub struct Config {
     /// Show tokens and speed after each answer; `None` means no.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_stats: Option<bool>,
+    /// The editor for `/edit` and Ctrl+O when `$VISUAL` and `$EDITOR`
+    /// aren't set (chosen when first needed), e.g. `nvim`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
     /// Save conversations automatically; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_save: Option<bool>,
@@ -482,6 +486,8 @@ pub enum Edit<'a> {
     RemoveModel(&'a str),
     /// Set a top-level on/off setting, e.g. `show_thinking`.
     SetFlag(&'a str, bool),
+    /// Set a top-level text setting, e.g. `editor`.
+    SetText(&'a str, &'a str),
     /// Replace the `profile` object.
     SetProfile(&'a Profile),
 }
@@ -607,6 +613,13 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
                 None => {
                     let at = after_active_model(&obj);
                     obj.insert(at, key, CstInputValue::Bool(value));
+                }
+            },
+            Edit::SetText(key, value) => match obj.get(key) {
+                Some(prop) => prop.set_value(value.into()),
+                None => {
+                    let at = after_active_model(&obj);
+                    obj.insert(at, key, value.into());
                 }
             },
         }
@@ -833,6 +846,18 @@ mod tests {
     #[test]
     fn broken_syntax_is_a_parse_error() {
         assert!(parse(r#"{"active_model": "#).is_err());
+    }
+
+    #[test]
+    fn editor_is_saved_as_text() {
+        let out = apply_edits(DEFAULT_TEMPLATE, &[Edit::SetText("editor", "code --wait")]).unwrap();
+        assert!(
+            out.contains("\"active_model\": \"gpt-4o-mini\",\n  \"editor\": \"code --wait\","),
+            "{out}"
+        );
+        let out = apply_edits(&out, &[Edit::SetText("editor", "nvim")]).unwrap();
+        assert_eq!(out.matches("\"editor\"").count(), 1, "{out}");
+        assert_eq!(parse(&out).unwrap().editor.as_deref(), Some("nvim"));
     }
 
     #[test]

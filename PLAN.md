@@ -266,7 +266,7 @@ the date into the system prompt. Order: the foundation, then the tools.
 
 ### Next ideas (agreed 2026-12-16, before MCP)
 
-Suggested order: `$EDITOR`, then the rest.
+Suggested order: the rest, as the user likes.
 
 - [x] ~~Read from a pipe~~: already existed since v0.1.0 (piped text goes
       below the one-shot question; without a question, each piped line
@@ -289,7 +289,18 @@ Suggested order: `$EDITOR`, then the rest.
       Failure: one warning per session. The folder is `Repl::conversations`
       (from main; tests use temp folders). Later maybe: a limit on how many
       conversations are kept.
-- [ ] `/edit`: write a long message in `$EDITOR` (like git commit).
+- [x] `/edit [text]` and Ctrl+O (reedline's own default key for
+      `OpenEditor`, inactive until a buffer editor is set: nothing
+      overridden; now a host command, so Ctrl+O and `/edit` share one
+      path): `$VISUAL`, `$EDITOR` (read once in main), else the config's
+      `"editor"`, else ask once (user's idea; a container had no vi):
+      installed of vi, vim, nvim, nano, emacs, micro, hx, or "Other" (a
+      command), saved with `Edit::SetText`, plus a tip to set `$EDITOR`.
+      Exit 127 = not found, with a hint. Run by `sh -c
+      '<editor> "$@"'` so options work. File: state folder,
+      `message-<pid>.md`, 0600, removed on exit. The result waits in the
+      input line (Enter sends, Ctrl+C discards); an editor error changes
+      nothing.
 - [ ] `/system`: change the system prompt for this session only.
 - [ ] Ask several models: send the last question to another model
       (`/ask <model>` or `/compare`) to compare answers.

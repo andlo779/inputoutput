@@ -40,6 +40,15 @@ pub fn history_file() -> Option<PathBuf> {
     Some(state_dir(&home, state.as_deref()).join("history"))
 }
 
+/// The file a message is written in with the user's editor (`/edit`,
+/// Ctrl+O): one per running app, in the state folder (owner-only), `.md`
+/// so editors show Markdown. `None` without a home folder.
+pub fn message_file() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let state = std::env::var("XDG_STATE_HOME").ok();
+    Some(state_dir(&home, state.as_deref()).join(format!("message-{}.md", std::process::id())))
+}
+
 /// Make sure `path` exists and only its owner can read it (0600); its
 /// folder is created as 0700 if missing. For files that may hold anything
 /// the user typed.

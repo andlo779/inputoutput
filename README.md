@@ -163,6 +163,7 @@ These settings sit next to `active_model` instead of in a model entry:
 | `show_thinking` | `false` | Show the thinking of reasoning models. `/thinking on` / `off` changes it. |
 | `format_replies` | `true` | Format Markdown in replies. `/format on` / `off` changes it. |
 | `show_stats` | `false` | Show tokens and speed after each answer. `/stats on` / `off` changes it. |
+| `editor` | none | The editor for `/edit` and Ctrl+O if `$VISUAL` and `$EDITOR` aren't set; asked the first time. |
 | `auto_save` | `true` | Save each conversation automatically. `/autosave on` / `off` changes it. |
 | `save_input_history` | `true` | Keep your inputs across sessions. `/history on` / `off` changes it. |
 | `profile` | none | What models are told about you; set up with `/profile` (see below). |
@@ -240,6 +241,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 |---|---|
 | `/model [name]` | Switch the model. Without a name you get a list. The conversation continues. |
 | `/models` | List the models; `*` marks the active one. |
+| `/edit [text]` | Write a message in your editor (see below). |
 | `/retry` | Send your last message again and replace the answer. Uses the current model, so `/model other` then `/retry` compares models. |
 | `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
 | `/save [file]` | Save the conversation as a Markdown file (see below). |
@@ -267,6 +269,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | Alt+Enter, Ctrl+J | New line (every terminal) |
 | `\` at the end of a line, then Enter | Continue on the next line |
 | Ctrl+X | Choose the model; what you typed stays in the input |
+| Ctrl+O | Write the message in your editor, starting with what you typed |
 | Tab, Shift+Tab | Complete commands, model names and `@` paths, move through the choices |
 | Up / Down | Move between lines; at the first/last line, recall earlier inputs (also from earlier sessions) |
 | Ctrl+R | Search earlier inputs |
@@ -275,6 +278,18 @@ Attached old/main.rs (120 lines, 3.4 KB)
 
 Pasted text arrives as one block, so a pasted multi-line text is never sent
 halfway.
+
+**Writing in your editor:** for long messages, `/edit` (or Ctrl+O, which
+starts with what you typed so far) opens your editor. Like `git commit`, it
+uses `$VISUAL`, else `$EDITOR`; values with options work, e.g.
+`EDITOR="code --wait"`. If neither is set, the app asks once which of the
+installed editors to use (or another command) and saves it in the config as
+`"editor"`; setting `$EDITOR` in your shell (e.g. `export EDITOR=nvim` in
+`~/.zshrc`) is the better way, as git and other tools use it too. Save and
+close the editor, and the text is in the input line: Enter sends it, Ctrl+C
+discards it. Quitting the editor with an
+error (vim's `:cq`) changes nothing. The text is written to a file only you
+can read (in `~/.local/state/inputoutput/`), removed when you quit.
 
 **Shift+Enter** only works in terminals that report it separately from Enter
 (kitty keyboard protocol): for example kitty, WezTerm, Ghostty, foot and

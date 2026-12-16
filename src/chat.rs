@@ -12,7 +12,7 @@ use crate::attach;
 use crate::client::{Client, ClientError, Message, Role};
 use crate::clipboard;
 use crate::config::{self, Config, Edit, ModelConfig, Profile};
-use crate::input::{Input, InputSource};
+use crate::input::{self, Input, InputSource};
 use crate::markdown;
 use crate::save;
 use crate::think::Delta;
@@ -536,6 +536,8 @@ pub enum Command {
     Save(Option<String>),
     /// Continue a saved conversation; optional file name.
     Load(Option<String>),
+    /// Write a message in the user's editor; optional start of it.
+    Edit(Option<String>),
     /// Save conversations automatically, or not.
     AutoSave(Option<String>),
     /// Set up or change what models are told about the user.
@@ -576,6 +578,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "stats" => Command::Stats(arg),
         "save" => Command::Save(arg),
         "load" => Command::Load(arg),
+        "edit" => Command::Edit(arg),
         "autosave" => Command::AutoSave(arg),
         "profile" => Command::Profile,
         "compact" => Command::Compact(arg),
@@ -619,6 +622,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "/remove-model",
         description: "remove a model connection",
         takes_model: true,
+    },
+    CommandInfo {
+        name: "/edit",
+        description: "write a message in your editor ($VISUAL / $EDITOR; also Ctrl+O)",
+        takes_model: false,
     },
     CommandInfo {
         name: "/retry",
@@ -696,6 +704,7 @@ pub const HELP: &str = "\
 Commands:
   /model [name]         switch the model (the conversation continues)
   /models               list the models
+  /edit [text]          write a message in your editor (also Ctrl+O)
   /retry                send the last message again (to the current model)
   /copy [code]          copy the last reply (or its last code block)
   /save [file]          save the conversation as Markdown
@@ -724,6 +733,7 @@ Keys:
   Alt+Enter, Ctrl+J     new line (every terminal)
   \\ then Enter          continue on the next line
   Ctrl+X                choose the model (keeps what you typed)
+  Ctrl+O                write the message in your editor ($VISUAL / $EDITOR)
   Tab                   complete commands, model names and @paths
   Up / Down             move between lines, recall earlier inputs
   Ctrl+R                search earlier inputs
@@ -850,6 +860,8 @@ pub struct Repl<'a> {
     /// Where conversations are saved (`/save`, auto-save, `/load`);
     /// `None` without a home folder.
     pub conversations: Option<PathBuf>,
+    /// The editor from `$VISUAL` / `$EDITOR`, if set.
+    pub env_editor: Option<String>,
 }
 
 impl Repl<'_> {
@@ -889,6 +901,12 @@ impl Repl<'_> {
                         self.wizard(&mut out, Self::choose_model, None)?;
                         continue;
                     }
+                    Input::EditMessage => {
+                        // Starts with the text typed so far.
+                        writeln!(out)?;
+                        self.edit(None, &mut input, &mut out)?;
+                        continue;
+                    }
                 };
             let text = text.trim();
             if text.is_empty() {
@@ -913,6 +931,10 @@ impl Repl<'_> {
                 Some(Command::Format(what)) => self.toggle(&FORMAT, what.as_deref(), &mut out)?,
                 Some(Command::Stats(what)) => self.toggle(&STATS, what.as_deref(), &mut out)?,
                 Some(Command::Save(file)) => self.save(&mut session, file.as_deref(), &mut out)?,
+                Some(Command::Edit(text)) => {
+                    let text = text.unwrap_or_default();
+                    self.edit(Some(&text), &mut input, &mut out)?
+                }
                 Some(Command::AutoSave(what)) => {
                     self.toggle(&AUTOSAVE, what.as_deref(), &mut out)?
                 }
@@ -1346,6 +1368,81 @@ impl Repl<'_> {
             Ok(()) => writeln!(out, "{}\n", saved_line(history, &shown)),
             Err(e) => writeln!(out, "error: could not save to {shown}: {e}\n"),
         }
+    }
+
+    /// Write a message in the user's editor, starting with `text` (`None`:
+    /// with what is in the input line, for Ctrl+O); it waits in the input
+    /// line, to send with Enter.
+    fn edit(
+        &mut self,
+        text: Option<&str>,
+        input: &mut impl InputSource,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.ui.is_none() {
+            return writeln!(out, "This command needs an interactive terminal.\n");
+        }
+        let Some(editor) = self.editor(out)? else {
+            return Ok(());
+        };
+        out.flush()?;
+        match input.edit(text, &editor) {
+            Ok(text) if text.trim().is_empty() => writeln!(out, "Nothing written.\n"),
+            Ok(_) => writeln!(
+                out,
+                "Your message is in the input line: Enter sends it, Ctrl+C discards it.\n"
+            ),
+            Err(e) if e.get_ref().is_some_and(|e| e.is::<NeedsTerminal>()) => {
+                writeln!(out, "This command needs an interactive terminal.\n")
+            }
+            Err(e) => writeln!(out, "error: {e}\n"),
+        }
+    }
+
+    /// The user's editor: `$VISUAL` or `$EDITOR` (as git reads them), else
+    /// `"editor"` from the config, else asked once and saved there. `None`
+    /// if the user cancelled.
+    fn editor(&mut self, out: &mut impl Write) -> io::Result<Option<String>> {
+        let configured = self.config.editor.clone().filter(|e| !e.trim().is_empty());
+        if let Some(editor) = self.env_editor.clone().or(configured) {
+            return Ok(Some(editor));
+        }
+        let Some(ui) = self.ui.as_mut() else {
+            return Ok(None);
+        };
+        writeln!(
+            out,
+            "$VISUAL and $EDITOR aren't set, so inputoutput doesn't know your editor.\n\
+             Tip: set it in your shell to use it in git and other tools too, e.g.\n\
+             export EDITOR=nvim in ~/.zshrc or ~/.bashrc.\n"
+        )?;
+        let installed = input::installed_editors();
+        let mut items: Vec<String> = installed.iter().map(|e| (*e).to_string()).collect();
+        items.push(OTHER_EDITOR.into());
+        self.interrupts.capture();
+        let choice = match ui.select("Which editor should inputoutput use?", &items, 0) {
+            Ok(Some(i)) if i < installed.len() => Ok(Some(installed[i].to_string())),
+            Ok(Some(_)) => ui
+                .text("Editor command (e.g. code --wait)", "")
+                .map(|e| e.map(|e| e.trim().to_string()).filter(|e| !e.is_empty())),
+            other => other.map(|_| None),
+        };
+        self.interrupts.release();
+        let Some(editor) = choice? else {
+            writeln!(out, "Cancelled, nothing changed.\n")?;
+            return Ok(None);
+        };
+        match config::save_edits(&self.config_path, &[Edit::SetText("editor", &editor)]) {
+            Ok(_) => writeln!(
+                out,
+                "Saved to {}: \"editor\": \"{editor}\". $VISUAL or $EDITOR take over if you \
+                 set them.\n",
+                self.config_path.display()
+            )?,
+            Err(e) => writeln!(out, "error: {e}\nUsing {editor} for this session.\n")?,
+        }
+        self.config.editor = Some(editor.clone());
+        Ok(Some(editor))
     }
 
     /// Continue a saved conversation: `file` (a path, or a name in the
@@ -1823,7 +1920,7 @@ fn list_models(
 
 /// Marker error: a step needed to ask something without a terminal.
 #[derive(Debug)]
-struct NeedsTerminal;
+pub struct NeedsTerminal;
 
 impl std::fmt::Display for NeedsTerminal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2282,6 +2379,9 @@ fn saved_line(history: &[Message], shown: &str) -> String {
     let s = if turns == 1 { "" } else { "s" };
     format!("Saved the conversation ({turns} message{s}) to {shown}.")
 }
+
+/// The last choice for the editor: type a command.
+const OTHER_EDITOR: &str = "Other (type the command)…";
 
 /// How many saved conversations `/load` offers.
 const LOAD_CHOICES: usize = 20;
@@ -3120,6 +3220,7 @@ mod tests {
             ui: None,
             resume: false,
             conversations: None,
+            env_editor: None,
         }
     }
 
@@ -3279,10 +3380,65 @@ mod tests {
                 ui,
                 resume,
                 conversations: conversations.map(Path::to_path_buf),
+                env_editor: None,
             };
             let mut out = Vec::new();
             repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
             String::from_utf8(out).unwrap()
+        }
+
+        /// As in a terminal, with `/edit` and Ctrl+O recorded instead of
+        /// opening an editor: returns the output and each (start text,
+        /// editor). `env_editor`: as if `$EDITOR` were set.
+        fn run_editing(
+            &self,
+            input: &str,
+            answers: Vec<A>,
+            env_editor: Option<&str>,
+        ) -> (String, Vec<(Option<String>, String)>) {
+            /// An editor opened: the text it started with, the editor.
+            type Opened = (Option<String>, String);
+            /// Piped lines; "^O" stands for Ctrl+O.
+            struct Editing<'a> {
+                lines: PlainInput<&'a [u8]>,
+                edits: std::rc::Rc<std::cell::RefCell<Vec<Opened>>>,
+            }
+            impl InputSource for Editing<'_> {
+                fn read(&mut self, prompt: &str, out: &mut dyn Write) -> io::Result<Input> {
+                    match self.lines.read(prompt, out)? {
+                        Input::Text(t) if t == "^O" => Ok(Input::EditMessage),
+                        other => Ok(other),
+                    }
+                }
+                fn edit(&mut self, initial: Option<&str>, editor: &str) -> io::Result<String> {
+                    self.edits
+                        .borrow_mut()
+                        .push((initial.map(str::to_string), editor.to_string()));
+                    Ok("written".into())
+                }
+            }
+            let (_tx, interrupts) = Interrupts::manual();
+            let mut repl = Repl {
+                rt: &self.rt,
+                client: &self.client,
+                config: config::load(&self.path).unwrap(),
+                config_path: self.path.clone(),
+                interactive: false,
+                color: false,
+                interrupts,
+                ui: Some(Box::new(ScriptedUi::new(answers))),
+                resume: false,
+                conversations: None,
+                env_editor: env_editor.map(str::to_string),
+            };
+            let edits = std::rc::Rc::default();
+            let source = Editing {
+                lines: PlainInput(input.as_bytes()),
+                edits: std::rc::Rc::clone(&edits),
+            };
+            let mut out = Vec::new();
+            repl.run(source, &mut out).unwrap();
+            (String::from_utf8(out).unwrap(), edits.take())
         }
 
         fn text(&self) -> String {
@@ -3446,6 +3602,7 @@ mod tests {
             ui: Some(Box::new(ScriptedUi::new([A::Yes]))),
             resume: false,
             conversations: None,
+            env_editor: None,
         };
         // The file gets broken by hand while the app runs.
         std::fs::write(&fx.path, "{ broken").unwrap();
@@ -3764,6 +3921,60 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
         assert_eq!(files(&dir).len(), 2);
+    }
+
+    #[test]
+    fn edit_uses_the_editor_from_the_environment() {
+        let fx = Fixture::new(r#"{"models": []}"#);
+        let (out, edits) = fx.run_editing("/edit Dear model,\n^O\n", vec![], Some("code --wait"));
+        assert_eq!(
+            edits,
+            [
+                (Some("Dear model,".into()), "code --wait".into()),
+                // Ctrl+O starts with what is in the input line.
+                (None, "code --wait".into()),
+            ]
+        );
+        assert!(out.contains("Enter sends it, Ctrl+C discards it."), "{out}");
+        // Nothing asked, nothing saved.
+        assert!(!fx.text().contains("editor"), "{}", fx.text());
+    }
+
+    #[test]
+    fn edit_asks_for_the_editor_once_and_saves_it() {
+        let fx = Fixture::new(r#"{"models": []}"#);
+        let other = input::installed_editors().len();
+        let (out, edits) = fx.run_editing(
+            "/edit\n/edit\n",
+            vec![A::Pick(other), A::Text(" code --wait ")],
+            None,
+        );
+        assert!(out.contains("$VISUAL and $EDITOR aren't set"), "{out}");
+        assert!(out.contains("export EDITOR=nvim"), "{out}");
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().all(|(_, e)| e == "code --wait"), "{edits:?}");
+        assert_eq!(fx.config().editor.as_deref(), Some("code --wait"));
+        // Next time it comes from the config: no question (no answers left).
+        let (out, edits) = fx.run_editing("/edit\n", vec![], None);
+        assert!(!out.contains("aren't set"), "{out}");
+        assert_eq!(edits[0].1, "code --wait");
+
+        // Cancelling chooses nothing and opens nothing.
+        let fx = Fixture::new(r#"{"models": []}"#);
+        let (out, edits) = fx.run_editing("/edit\n", vec![A::Cancel], None);
+        assert!(out.contains("Cancelled, nothing changed."), "{out}");
+        assert!(edits.is_empty());
+        assert_eq!(fx.config().editor, None);
+    }
+
+    #[test]
+    fn edit_needs_a_terminal() {
+        let fx = Fixture::new(r#"{"models": []}"#);
+        let out = fx.run_plain("/edit hello\n");
+        assert!(
+            out.contains("This command needs an interactive terminal."),
+            "{out}"
+        );
     }
 
     #[test]
