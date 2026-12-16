@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to inputoutput. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Replies are formatted: headings, bold, italic, strikethrough, lists,
+  quotes, links and code in colour. Each line is redrawn formatted as soon
+  as it is complete. One-shot mode, piped output and `NO_COLOR` keep the
+  plain text, and `/copy` copies the original Markdown.
+- Reasoning models (DeepSeek-R1, Qwen3, Gemma 4, ...) can show their thinking
+  dimmed before the answer. `/thinking on` turns it on, `/thinking off` hides
+  it again; the choice is saved as `show_thinking` in the config (hidden by
+  default). The thinking is never sent back to the model, copied or printed
+  in one-shot mode.
+
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- Send files with a message by mentioning them: `explain @src/main.rs`.
+  Tab completes the path; quotes allow spaces (`@"my notes.txt"`). Works in
+  one-shot mode too.
+- Homebrew: `brew install andlo779/tap/inputoutput`. The formula is updated
+  automatically with each release.
+
+### Changed
+
+- Both macOS binaries are built in one release job, so a release waits for
+  fewer runners.
+
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- One-shot mode: `inputoutput "question"` prints the answer and exits; text
+  piped in is added below the question. `-m/--model NAME` picks a model for
+  one run.
+- `--version` and `--help`.
+- `/retry` sends your last message again and replaces the answer.
+- `/copy` puts the last reply on the clipboard (OSC 52, works over SSH);
+  `/copy code` copies only its last code block.
+- `/add-model` and `/edit-model` offer the model IDs the server lists.
+
+### Changed
+
+- The startup message is a framed box with the version, the active model
+  and a short hint; warnings appear below it.
+
+## [0.1.0] - 2026-12-14
+
+First release.
+
+### Added
+
+- Chat with any OpenAI-compatible server (`/chat/completions`), with
+  replies streaming in token by token. Ctrl+C stops a reply.
+- Several models in one config file (`config.jsonc`, comments allowed); the
+  active one is shown in the prompt. `/model`, `/models` and a model picker
+  at startup.
+- `/add-model`, `/edit-model` and `/remove-model` change the config from
+  inside the app, keeping comments and formatting.
+- Multi-line input (Shift+Enter, Alt+Enter, Ctrl+J, `\` at the line end),
+  input history and Tab completion of commands and model names.
+- Binaries for Linux and macOS (x86_64 and ARM) on every release.
+
+[Unreleased]: https://github.com/andlo779/inputoutput/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/andlo779/inputoutput/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/andlo779/inputoutput/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/andlo779/inputoutput/releases/tag/v0.1.0

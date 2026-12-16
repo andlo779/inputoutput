@@ -348,17 +348,21 @@ and every pull request.
 
 ### Releasing
 
-1. Set the new version in `Cargo.toml` (e.g. `0.2.0`), run `cargo build` so
-   `Cargo.lock` follows, and commit.
-2. Tag and push:
+1. In `CHANGELOG.md`, rename `## [Unreleased]` to the new version and date,
+   e.g. `## [0.4.0] - 2026-12-20`, add an empty `## [Unreleased]` above it
+   and update the links at the end.
+2. Set the same version in `Cargo.toml`, run `cargo build` so `Cargo.lock`
+   follows, and commit.
+3. Tag and push:
    ```sh
-   git tag v0.2.0
-   git push origin main v0.2.0
+   git tag v0.4.0
+   git push origin main v0.4.0
    ```
-3. The release workflow builds the four binaries and publishes them as a
-   GitHub release. The tag must match the version in `Cargo.toml`, or the
-   workflow stops before building anything.
-4. After publishing, the workflow updates `Formula/inputoutput.rb` in
+4. The release workflow checks that the tag matches `Cargo.toml` and that
+   `CHANGELOG.md` has a section for it (otherwise it stops before building
+   anything), builds the four binaries and publishes them as a GitHub
+   release, with that section as the release notes.
+5. After publishing, the workflow updates `Formula/inputoutput.rb` in
    [homebrew-tap](https://github.com/andlo779/homebrew-tap) with the new
    version and checksums (`packaging/homebrew-formula.sh`), so
    `brew upgrade` picks up the release. This needs the secret

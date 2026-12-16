@@ -27,8 +27,12 @@ jobs:
             echo "Tag $TAG does not match Cargo.toml version $version" >&2
             exit 1
           fi
+      # The notes come from the tag's section in CHANGELOG.md; without
+      # one, the release stops here, before anything is built.
+      - name: Get the release notes
+        run: packaging/release-notes.sh "${TAG#v}" > release-notes.md
       - name: Create draft release
-        run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+        run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file release-notes.md
 
   build:
     name: build ${{ matrix.name }}
