@@ -71,6 +71,9 @@ pub struct Config {
     pub active_model: String,
     #[serde(default)]
     pub models: Vec<ModelConfig>,
+    /// Show the thinking of reasoning models; `None` means no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_thinking: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +95,11 @@ pub struct ModelConfig {
 }
 
 impl Config {
+    /// Whether to show the thinking of reasoning models (default: no).
+    pub fn show_thinking(&self) -> bool {
+        self.show_thinking.unwrap_or(false)
+    }
+
     /// The active model entry, if `active_model` matches a configured model.
     pub fn active(&self) -> Option<&ModelConfig> {
         self.models.iter().find(|m| m.name == self.active_model)
@@ -276,6 +284,8 @@ pub enum Edit<'a> {
     },
     /// Remove the entry named `name`.
     RemoveModel(&'a str),
+    /// Set `show_thinking`.
+    ShowThinking(bool),
 }
 
 /// Apply `edits` to the file at `path` and return the new config.
@@ -368,6 +378,22 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
                 }
             }
             Edit::RemoveModel(name) => find(name)?.remove(),
+            Edit::ShowThinking(show) => match obj.get("show_thinking") {
+                Some(prop) => prop.set_value(CstInputValue::Bool(show)),
+                None => {
+                    // Right after "active_model", where people look.
+                    let at = obj
+                        .properties()
+                        .iter()
+                        .position(|p| {
+                            p.name()
+                                .and_then(|n| n.decoded_value().ok())
+                                .is_some_and(|n| n == "active_model")
+                        })
+                        .map_or(0, |i| i + 1);
+                    obj.insert(at, "show_thinking", CstInputValue::Bool(show));
+                }
+            },
         }
     }
     Ok(root.to_string())
@@ -572,10 +598,28 @@ mod tests {
     }
 
     #[test]
+    fn show_thinking_is_saved_next_to_active_model() {
+        let out = apply_edits(DEFAULT_TEMPLATE, &[Edit::ShowThinking(false)]).unwrap();
+        assert!(
+            out.contains("\"active_model\": \"gpt-4o-mini\",\n  \"show_thinking\": false,"),
+            "{out}"
+        );
+        assert!(!parse(&out).unwrap().show_thinking());
+        let out = apply_edits(&out, &[Edit::ShowThinking(true)]).unwrap();
+        assert_eq!(out.matches("show_thinking").count(), 1, "{out}");
+        assert!(parse(&out).unwrap().show_thinking());
+        // Without "active_model" it goes first.
+        let out = apply_edits("{\"models\": []}", &[Edit::ShowThinking(false)]).unwrap();
+        assert!(parse(&out).unwrap().show_thinking == Some(false), "{out}");
+        assert!(!parse("{}").unwrap().show_thinking(), "hidden by default");
+    }
+
+    #[test]
     fn active_is_none_for_empty_or_unknown_name() {
         let mut cfg = Config {
             active_model: String::new(),
             models: vec![model("a")],
+            ..Default::default()
         };
         assert!(cfg.active().is_none());
         cfg.active_model = "b".into();
@@ -602,6 +646,7 @@ mod tests {
                 no_model,
                 model(""),
             ],
+            ..Default::default()
         };
         let problems = cfg.problems();
         assert_eq!(problems.len(), 5, "{problems:#?}");

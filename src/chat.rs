@@ -13,6 +13,7 @@ use crate::client::{Client, ClientError, Message, Role};
 use crate::clipboard;
 use crate::config::{self, Config, Edit, ModelConfig};
 use crate::input::{Input, InputSource};
+use crate::think::Delta;
 use crate::wizard::{self, ListModels, Ui};
 
 /// Conversation history for the current session only.
@@ -51,8 +52,9 @@ impl Session {
     }
 
     /// Send `text` with the whole history, calling `on_delta` for each
-    /// piece of the reply as it arrives. If `cancel` completes first, the
-    /// reply is stopped.
+    /// piece of the reply as it arrives (thinking and answer). If `cancel`
+    /// completes first, the reply is stopped. Only the answer is kept in
+    /// the history; the thinking never is.
     ///
     /// History afterwards:
     /// - complete reply: user message + reply are kept
@@ -65,14 +67,16 @@ impl Session {
         model: &ModelConfig,
         api_key: Option<&str>,
         text: &str,
-        mut on_delta: impl FnMut(&str),
+        mut on_delta: impl FnMut(Delta),
         cancel: impl Future<Output = ()>,
     ) -> Result<Reply, ClientError> {
         self.history.push(Message::new(Role::User, text));
         let mut partial = String::new();
         let result = {
             let stream = client.stream(model, api_key, &self.history, |d| {
-                partial.push_str(d);
+                if let Delta::Text(text) = d {
+                    partial.push_str(text);
+                }
                 on_delta(d);
             });
             tokio::select! {
@@ -206,9 +210,12 @@ pub fn answer_once(
         api_key.as_deref(),
         text,
         |delta| {
-            if write_err.is_none() {
-                ends_with_newline = delta.ends_with('\n');
-                write_err = write!(out, "{delta}").and_then(|()| out.flush()).err();
+            // Only the answer: the output may go to a file or a script.
+            if let Delta::Text(text) = delta
+                && write_err.is_none()
+            {
+                ends_with_newline = text.ends_with('\n');
+                write_err = write!(out, "{text}").and_then(|()| out.flush()).err();
             }
         },
         interrupts.next(),
@@ -237,6 +244,8 @@ pub enum Command {
     Retry,
     /// Copy the last reply; optional `code` for its last code block.
     Copy(Option<String>),
+    /// Show or hide the thinking of reasoning models; `on` / `off`.
+    Thinking(Option<String>),
     /// Optional model name given after the command.
     EditModel(Option<String>),
     RemoveModel(Option<String>),
@@ -264,6 +273,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "models" => Command::Models,
         "copy" => Command::Copy(arg),
         "retry" => Command::Retry,
+        "thinking" => Command::Thinking(arg),
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
         _ => Command::Unknown(line.to_string()),
@@ -315,6 +325,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/thinking",
+        description: "show or hide the thinking of reasoning models (on/off)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/clear",
         description: "start a new conversation",
         takes_model: false,
@@ -337,6 +352,7 @@ Commands:
   /models               list the models
   /retry                send the last message again (to the current model)
   /copy [code]          copy the last reply (or its last code block)
+  /thinking [on|off]    show or hide the thinking of reasoning models
   /add-model            add a model connection (wizard)
   /edit-model [name]    change a model connection
   /remove-model [name]  remove a model connection
@@ -369,8 +385,11 @@ pub struct Repl<'a> {
     pub client: &'a Client,
     pub config: Config,
     pub config_path: PathBuf,
-    /// Show the "thinking…" indicator (only on a real terminal).
+    /// Show the "thinking…" indicator and the model's thinking (only on a
+    /// real terminal).
     pub interactive: bool,
+    /// Use colours (a terminal, and `NO_COLOR` not set).
+    pub color: bool,
     pub interrupts: Interrupts,
     /// Prompts for the wizard; `None` when not running in a terminal.
     pub ui: Option<Box<dyn Ui>>,
@@ -407,6 +426,7 @@ impl Repl<'_> {
                 Some(Command::Models) => self.list_models(&mut out)?,
                 Some(Command::Retry) => self.retry(&mut session, &mut out)?,
                 Some(Command::Copy(what)) => self.copy(&session, what.as_deref(), &mut out)?,
+                Some(Command::Thinking(what)) => self.thinking(what.as_deref(), &mut out)?,
                 Some(Command::EditModel(name)) => self.wizard(&mut out, Self::edit_model, name)?,
                 Some(Command::RemoveModel(name)) => {
                     self.wizard(&mut out, Self::remove_model, name)?
@@ -456,14 +476,13 @@ impl Repl<'_> {
         };
         let api_key = model.api_key();
 
-        let mut indicator = self.interactive;
-        if indicator {
-            write!(out, "thinking…")?;
-            out.flush()?;
-        }
-
+        let mut view = ReplyView::new(
+            self.interactive,
+            self.interactive && self.config.show_thinking(),
+            self.color,
+        );
+        view.start(out)?;
         let mut write_err = None;
-        let mut ends_with_newline = true;
         self.interrupts.capture();
         let result = self.rt.block_on(session.send(
             self.client,
@@ -471,19 +490,9 @@ impl Repl<'_> {
             api_key.as_deref(),
             text,
             |delta| {
-                if write_err.is_some() {
-                    return;
+                if write_err.is_none() {
+                    write_err = view.delta(delta, out).err();
                 }
-                let r = (|| {
-                    if indicator {
-                        write!(out, "\r\x1b[2K")?;
-                        indicator = false;
-                    }
-                    write!(out, "{delta}")?;
-                    out.flush()
-                })();
-                ends_with_newline = delta.ends_with('\n');
-                write_err = r.err();
             },
             self.interrupts.next(),
         ));
@@ -491,13 +500,7 @@ impl Repl<'_> {
         if let Some(e) = write_err {
             return Err(e);
         }
-
-        if indicator {
-            write!(out, "\r\x1b[2K")?;
-        }
-        if !ends_with_newline {
-            writeln!(out)?;
-        }
+        view.end(out)?;
         match result {
             Ok(Reply::Complete(_)) => writeln!(out),
             Ok(Reply::Cancelled(_)) => writeln!(out, "[reply stopped]\n"),
@@ -571,6 +574,45 @@ impl Repl<'_> {
             "Copied {label} to the clipboard ({} characters).\n",
             text.chars().count()
         )
+    }
+
+    /// Show whether the thinking is shown, or switch it and save that.
+    fn thinking(&mut self, what: Option<&str>, out: &mut impl Write) -> io::Result<()> {
+        let show = match what {
+            None => {
+                let (now, other) = if self.config.show_thinking() {
+                    ("shown", "off")
+                } else {
+                    ("hidden", "on")
+                };
+                return writeln!(
+                    out,
+                    "The thinking of reasoning models is {now}. Change it with /thinking {other}.\n"
+                );
+            }
+            Some("on") => true,
+            Some("off") => false,
+            Some(other) => {
+                return writeln!(
+                    out,
+                    "Unknown /thinking option \"{other}\". Use on or off.\n"
+                );
+            }
+        };
+        match config::save_edits(&self.config_path, &[Edit::ShowThinking(show)]) {
+            Ok(_) => {
+                // Only this setting: the rest of the config in memory (e.g.
+                // a model chosen with -m) stays as it is.
+                self.config.show_thinking = Some(show);
+                let now = if show { "shown" } else { "hidden" };
+                writeln!(
+                    out,
+                    "The thinking of reasoning models is now {now}. Saved to {}.\n",
+                    self.config_path.display()
+                )
+            }
+            Err(e) => writeln!(out, "error: {e}\nNothing was changed.\n"),
+        }
     }
 
     fn list_models(&self, out: &mut impl Write) -> io::Result<()> {
@@ -902,6 +944,145 @@ fn pick<'c>(
 }
 
 /// The first line of `text`, shortened to about 60 characters.
+/// Prints a streamed reply: the "thinking…" indicator, the model's
+/// thinking (dimmed, with a margin) and the answer.
+struct ReplyView {
+    /// "thinking…" is on screen.
+    indicator: bool,
+    show_thinking: bool,
+    dim: console::Style,
+    phase: Phase,
+    /// Some thinking text was printed.
+    wrote_thinking: bool,
+    /// Newlines in the thinking not printed yet: trailing ones are dropped.
+    pending_newlines: usize,
+    /// The next thinking text starts a line (needs the margin).
+    at_line_start: bool,
+    ends_with_newline: bool,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Waiting,
+    Thinking,
+    Answer,
+}
+
+impl ReplyView {
+    fn new(indicator: bool, show_thinking: bool, color: bool) -> Self {
+        Self {
+            indicator,
+            show_thinking,
+            dim: console::Style::new().dim().force_styling(color),
+            phase: Phase::Waiting,
+            wrote_thinking: false,
+            pending_newlines: 0,
+            at_line_start: true,
+            ends_with_newline: true,
+        }
+    }
+
+    fn start(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.indicator {
+            write!(out, "thinking…")?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    fn delta(&mut self, delta: Delta, out: &mut impl Write) -> io::Result<()> {
+        match delta {
+            Delta::Thinking(text) => {
+                // Hidden: "thinking…" stays until the answer starts.
+                if !self.show_thinking || self.phase == Phase::Answer {
+                    return Ok(());
+                }
+                if self.phase == Phase::Waiting {
+                    self.clear_indicator(out)?;
+                    writeln!(out, "{}", self.dim.apply_to("Thinking"))?;
+                    self.phase = Phase::Thinking;
+                }
+                self.thinking_text(text, out)?;
+            }
+            Delta::Text(text) => {
+                if self.phase != Phase::Answer {
+                    self.clear_indicator(out)?;
+                    self.end_thinking(out)?;
+                    self.phase = Phase::Answer;
+                }
+                write!(out, "{text}")?;
+                self.ends_with_newline = text.ends_with('\n');
+            }
+        }
+        out.flush()
+    }
+
+    /// The reply is over (complete, stopped or failed): end the last line.
+    fn end(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.clear_indicator(out)?;
+        if self.phase == Phase::Thinking && self.wrote_thinking {
+            writeln!(out)?;
+        }
+        if !self.ends_with_newline {
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+
+    fn clear_indicator(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.indicator {
+            write!(out, "\r\x1b[2K")?;
+            self.indicator = false;
+        }
+        Ok(())
+    }
+
+    fn thinking_text(&mut self, text: &str, out: &mut impl Write) -> io::Result<()> {
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                self.pending_newlines += 1;
+            }
+            // Blank lines and spaces before the first words are dropped.
+            let part = if self.wrote_thinking {
+                part
+            } else {
+                self.pending_newlines = 0;
+                part.trim_start()
+            };
+            if part.is_empty() {
+                continue;
+            }
+            for n in (0..self.pending_newlines).rev() {
+                writeln!(out)?;
+                // An empty line in the thinking keeps the margin.
+                if n > 0 {
+                    write!(out, "{}", self.dim.apply_to("│"))?;
+                }
+                self.at_line_start = true;
+            }
+            self.pending_newlines = 0;
+            if self.at_line_start {
+                write!(out, "{}", self.dim.apply_to("│ "))?;
+                self.at_line_start = false;
+            }
+            write!(out, "{}", self.dim.apply_to(part))?;
+            self.wrote_thinking = true;
+        }
+        Ok(())
+    }
+
+    /// Leave a blank line between the thinking and the answer.
+    fn end_thinking(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.phase == Phase::Thinking {
+            if self.wrote_thinking {
+                writeln!(out)?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+}
+
 fn preview(text: &str) -> String {
     const MAX: usize = 60;
     let first = text.lines().next().unwrap_or("");
@@ -1173,9 +1354,11 @@ mod tests {
             config: Config {
                 active_model: m.name.clone(),
                 models: vec![m.clone()],
+                ..Default::default()
             },
             config_path: PathBuf::from("/nonexistent/config.jsonc"),
             interactive: false,
+            color: false,
             interrupts,
             ui: None,
         }
@@ -1304,6 +1487,7 @@ mod tests {
                 config: config::load(&self.path).unwrap(),
                 config_path: self.path.clone(),
                 interactive: false,
+                color: false,
                 interrupts,
                 ui,
             };
@@ -1468,6 +1652,7 @@ mod tests {
             config: fx.config(),
             config_path: fx.path.clone(),
             interactive: false,
+            color: false,
             interrupts,
             ui: Some(Box::new(ScriptedUi::new([A::Yes]))),
         };
@@ -1806,6 +1991,101 @@ mod tests {
                 format!("read @{file}\n\nFile: {file}\n```\nhello\n```")
             );
         }
+    }
+
+    /// Feed `deltas` to a view and return what it printed.
+    fn view(show_thinking: bool, deltas: &[Delta]) -> String {
+        let mut v = ReplyView::new(true, show_thinking, false);
+        let mut out = Vec::new();
+        v.start(&mut out).unwrap();
+        for d in deltas {
+            v.delta(*d, &mut out).unwrap();
+        }
+        v.end(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn thinking_is_shown_with_a_margin() {
+        use Delta::{Text, Thinking};
+        let clear = "\r\x1b[2K";
+        let deltas = [
+            Thinking("\n\nFirst"),
+            Thinking(" line\n"),
+            Thinking("\nsecond line\n\n"),
+            Text("The answer."),
+        ];
+        assert_eq!(
+            view(true, &deltas),
+            format!("thinking…{clear}Thinking\n│ First line\n│\n│ second line\n\nThe answer.\n")
+        );
+        // Hidden: "thinking…" stays until the answer.
+        assert_eq!(
+            view(false, &deltas),
+            format!("thinking…{clear}The answer.\n")
+        );
+        // Stopped while thinking: the line is ended.
+        assert_eq!(
+            view(true, &[Thinking("hmm")]),
+            format!("thinking…{clear}Thinking\n│ hmm\n")
+        );
+        // No thinking at all: as before.
+        assert_eq!(view(true, &[Text("hi\n")]), format!("thinking…{clear}hi\n"));
+    }
+
+    #[test]
+    fn thinking_command_saves_the_choice() {
+        let fx = Fixture::new(r#"{"active_model": "", "models": []}"#);
+        let out = fx.run_plain("/thinking\n/thinking on\n/thinking\n/thinking maybe\n");
+        // Hidden by default.
+        assert!(
+            out.contains("is hidden. Change it with /thinking on."),
+            "{out}"
+        );
+        assert!(out.contains("is now shown. Saved to"), "{out}");
+        assert!(
+            out.contains("is shown. Change it with /thinking off."),
+            "{out}"
+        );
+        assert!(out.contains("Unknown /thinking option \"maybe\""), "{out}");
+        assert_eq!(fx.config().show_thinking, Some(true));
+    }
+
+    #[tokio::test]
+    async fn thinking_is_not_kept_in_the_history() {
+        let ms = Duration::from_millis;
+        let event = |d: Value| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": d}]})
+            )
+        };
+        let url = streaming_server(vec![
+            (
+                ms(0),
+                event(serde_json::json!({"reasoning_content": "hmm"})),
+            ),
+            (ms(0), delta_event("Yes.")),
+            (ms(0), DONE_EVENT.into()),
+        ])
+        .await;
+        let client = Client::new().unwrap();
+        let mut s = Session::new();
+        let mut seen = Vec::new();
+        let reply = s
+            .send(
+                &client,
+                &model(&url),
+                None,
+                "q",
+                |d| seen.push(format!("{d:?}")),
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, complete("Yes."));
+        assert_eq!(seen, ["Thinking(\"hmm\")", "Text(\"Yes.\")"]);
+        assert_eq!(s.history()[1], Message::new(Role::Assistant, "Yes."));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::config::ModelConfig;
 use crate::sse::SseParser;
+use crate::think::{Delta, Splitter};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Max time without receiving data from the server.
@@ -93,6 +94,22 @@ struct Choice {
 struct ResponseMessage {
     #[serde(default)]
     content: Option<String>,
+    /// Thinking of reasoning models. Kept loose (`Value`): only strings
+    /// are used, other shapes are ignored instead of failing the reply.
+    #[serde(default)]
+    reasoning_content: Option<serde_json::Value>,
+    #[serde(default)]
+    reasoning: Option<serde_json::Value>,
+}
+
+impl ResponseMessage {
+    /// The thinking in this message, if any. Servers that send both
+    /// fields send the same text, so the first one wins.
+    fn thinking(&self) -> Option<&str> {
+        [&self.reasoning_content, &self.reasoning]
+            .into_iter()
+            .find_map(|v| v.as_ref()?.as_str().filter(|s| !s.is_empty()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -116,20 +133,21 @@ fn is_json(response: &reqwest::Response) -> bool {
 }
 
 /// Parse a non-streaming `chat.completion` body.
-fn parse_full_response(text: &str) -> Result<String, ClientError> {
+fn parse_full_response(text: &str) -> Result<ResponseMessage, ClientError> {
     let parsed: ChatResponse = serde_json::from_str(text)
         .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(text))))?;
     parsed
         .choices
         .into_iter()
         .next()
-        .and_then(|c| c.message.content)
+        .map(|c| c.message)
+        .filter(|m| m.content.is_some() || m.thinking().is_some())
         .ok_or_else(|| ClientError::InvalidResponse("the reply contained no message".into()))
 }
 
-/// Parse one `chat.completion.chunk` event; returns its text, if any.
+/// Parse one `chat.completion.chunk` event; returns its delta, if any.
 /// An `{"error": ..}` event is turned into an error.
-fn parse_stream_event(data: &str) -> Result<Option<String>, ClientError> {
+fn parse_stream_event(data: &str) -> Result<Option<ResponseMessage>, ClientError> {
     let value: serde_json::Value = serde_json::from_str(data)
         .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(data))))?;
     if value.get("error").is_some() {
@@ -139,13 +157,17 @@ fn parse_stream_event(data: &str) -> Result<Option<String>, ClientError> {
     }
     let chunk: StreamChunk = serde_json::from_value(value)
         .map_err(|e| ClientError::InvalidResponse(format!("{e} in {}", truncate(data))))?;
-    Ok(chunk
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|c| c.delta)
-        .and_then(|d| d.content)
-        .filter(|s| !s.is_empty()))
+    Ok(chunk.choices.into_iter().next().and_then(|c| c.delta))
+}
+
+/// Pass a message's thinking and content through the splitter.
+fn take(splitter: &mut Splitter, message: &ResponseMessage, on_delta: &mut impl FnMut(Delta)) {
+    if let Some(thinking) = message.thinking() {
+        splitter.thinking(thinking, on_delta);
+    }
+    if let Some(content) = message.content.as_deref() {
+        splitter.content(content, on_delta);
+    }
 }
 
 pub struct Client {
@@ -209,17 +231,18 @@ impl Client {
     }
 
     /// Send the conversation with `"stream": true` and call `on_delta` for
-    /// each piece of text as it arrives. Returns the full reply.
+    /// each piece as it arrives: the model's thinking (reasoning models)
+    /// and the answer text. Returns the answer, without the thinking.
     ///
     /// The model's `system_prompt` (if any) is prepended to `history`. A
     /// server that ignores `stream` and answers with plain JSON is handled
-    /// too (`on_delta` is then called once with the whole reply).
+    /// too (`on_delta` is then called with the whole reply at once).
     pub async fn stream(
         &self,
         model: &ModelConfig,
         api_key: Option<&str>,
         history: &[Message],
-        mut on_delta: impl FnMut(&str),
+        mut on_delta: impl FnMut(Delta),
     ) -> Result<String, ClientError> {
         let url = endpoint(&model.base_url)?;
         let system = model
@@ -244,6 +267,7 @@ impl Client {
             .await
             .map_err(|e| self.map_send_error(e, &url))?;
         let status = response.status();
+        let mut splitter = Splitter::new();
 
         if !status.is_success() || is_json(&response) {
             let text = response
@@ -253,47 +277,40 @@ impl Client {
             if !status.is_success() {
                 return Err(status_error(status, &text, &url, &model.model));
             }
-            let reply = parse_full_response(&text)?;
-            on_delta(&reply);
-            return Ok(reply);
+            let message = parse_full_response(&text)?;
+            take(&mut splitter, &message, &mut on_delta);
+            return Ok(splitter.finish(&mut on_delta));
         }
 
         let mut parser = SseParser::new();
-        let mut reply = String::new();
         let mut saw_event = false;
-        let mut handle = |data: String, reply: &mut String| -> Result<bool, ClientError> {
-            saw_event = true;
-            if data.trim() == "[DONE]" {
-                return Ok(true);
-            }
-            if let Some(delta) = parse_stream_event(&data)? {
-                on_delta(&delta);
-                reply.push_str(&delta);
-            }
-            Ok(false)
-        };
-
         loop {
             let chunk = response
                 .chunk()
                 .await
                 .map_err(|e| self.map_send_error(e, &url))?;
-            let Some(chunk) = chunk else {
-                // Server closed the stream without [DONE]; accept what we have.
-                if let Some(data) = parser.finish() {
-                    handle(data, &mut reply)?;
+            // At the end, the server may have closed the stream without
+            // [DONE]; accept what arrived.
+            let (events, end) = match chunk {
+                Some(chunk) => (parser.push(&chunk), false),
+                None => (parser.finish().into_iter().collect(), true),
+            };
+            for data in events {
+                saw_event = true;
+                if data.trim() == "[DONE]" {
+                    return Ok(splitter.finish(&mut on_delta));
                 }
+                if let Some(delta) = parse_stream_event(&data)? {
+                    take(&mut splitter, &delta, &mut on_delta);
+                }
+            }
+            if end {
                 if !saw_event {
                     return Err(ClientError::InvalidResponse(
                         "the server sent no reply data".into(),
                     ));
                 }
-                return Ok(reply);
-            };
-            for data in parser.push(&chunk) {
-                if handle(data, &mut reply)? {
-                    return Ok(reply);
-                }
+                return Ok(splitter.finish(&mut on_delta));
             }
         }
     }
@@ -439,6 +456,14 @@ fn root_cause(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A streamed piece as text; thinking is marked.
+    fn piece(d: Delta) -> String {
+        match d {
+            Delta::Text(t) => t.to_string(),
+            Delta::Thinking(t) => format!("[thinking]{t}"),
+        }
+    }
     use crate::test_support::{DONE_EVENT, delta_event, streaming_server};
     use serde_json::json;
     use wiremock::matchers::{body_json, header, method, path};
@@ -489,7 +514,7 @@ mod tests {
     ) -> Result<(Vec<String>, String), ClientError> {
         let mut deltas = Vec::new();
         let full = client
-            .stream(m, key, &user("Hi"), |d| deltas.push(d.to_string()))
+            .stream(m, key, &user("Hi"), |d| deltas.push(piece(d)))
             .await?;
         Ok((deltas, full))
     }
@@ -540,9 +565,7 @@ mod tests {
         let mut deltas = Vec::new();
         let out = Client::new()
             .unwrap()
-            .stream(&m, Some("sk-test"), &history, |d| {
-                deltas.push(d.to_string())
-            })
+            .stream(&m, Some("sk-test"), &history, |d| deltas.push(piece(d)))
             .await
             .unwrap();
         assert_eq!(deltas, ["Fi", "ne."]);
@@ -610,6 +633,50 @@ mod tests {
         assert_eq!(out, "Hello wörld");
     }
 
+    fn event(delta: serde_json::Value) -> String {
+        format!("data: {}\n\n", json!({"choices": [{"delta": delta}]}))
+    }
+
+    #[tokio::test]
+    async fn separates_thinking_from_the_answer() {
+        let ms = Duration::from_millis;
+        let url = streaming_server(vec![
+            // DeepSeek style; empty content next to it is ignored.
+            (
+                ms(0),
+                event(json!({"reasoning_content": "Hmm", "content": ""})),
+            ),
+            // OpenRouter / Ollama style; an object form is ignored.
+            (ms(0), event(json!({"reasoning": ", 4."}))),
+            (ms(0), event(json!({"reasoning": {"text": "?"}}))),
+            (ms(0), event(json!({"content": "\n\nFour."}))),
+            (ms(0), DONE_EVENT.into()),
+        ])
+        .await;
+        let (deltas, out) = run(&Client::new().unwrap(), &model(&url), None)
+            .await
+            .unwrap();
+        assert_eq!(deltas, ["[thinking]Hmm", "[thinking], 4.", "Four."]);
+        assert_eq!(out, "Four.", "the thinking is not part of the reply");
+    }
+
+    #[tokio::test]
+    async fn separates_think_tags_in_plain_json() {
+        let (deltas, out) = run_against(json_reply("<think>hmm</think>\nYes."))
+            .await
+            .unwrap();
+        assert_eq!(deltas, ["[thinking]hmm", "Yes."]);
+        assert_eq!(out, "Yes.");
+
+        let template = ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant",
+                "reasoning_content": "hmm", "content": "Yes."}}]
+        }));
+        let (deltas, out) = run_against(template).await.unwrap();
+        assert_eq!(deltas, ["[thinking]hmm", "Yes."]);
+        assert_eq!(out, "Yes.");
+    }
+
     #[tokio::test]
     async fn times_out_when_stream_stalls() {
         let url = streaming_server(vec![
@@ -621,9 +688,7 @@ mod tests {
             Client::with_timeouts(Duration::from_secs(1), Duration::from_millis(200)).unwrap();
         let mut deltas = Vec::new();
         let err = client
-            .stream(&model(&url), None, &user("Hi"), |d| {
-                deltas.push(d.to_string())
-            })
+            .stream(&model(&url), None, &user("Hi"), |d| deltas.push(piece(d)))
             .await
             .unwrap_err();
         assert!(matches!(err, ClientError::Timeout(_)), "{err}");

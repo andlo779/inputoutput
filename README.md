@@ -22,6 +22,8 @@ Blinking cursor waits,
 - Add, change and remove models from inside the app, or edit the config file
   by hand. Comments in the file are kept when the app saves it.
 - Send files along with a message: `explain @src/main.rs`.
+- Reasoning models (DeepSeek-R1, Qwen3, Gemma 4, ...) can show their
+  thinking dimmed before the answer (`/thinking on`).
 - Multi-line input, Tab completion for commands, model names and file paths.
 - Runs on Linux and macOS. The conversation lives in memory only and is gone
   when you quit.
@@ -147,6 +149,12 @@ is created with permissions `0600`, because it can contain API keys.
 | `temperature` | no | 0 to 2. Lower is more focused, higher more varied. Left out = server default. |
 | `system_prompt` | no | Instructions sent before the conversation, e.g. the tone or language of the answers. |
 
+One setting sits next to `active_model` instead of in a model entry:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `show_thinking` | `false` | Show the thinking of reasoning models. `/thinking on` / `off` changes it. |
+
 Without any key, requests are sent without authentication, which is what
 local servers like Ollama expect.
 
@@ -196,6 +204,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/models` | List the models; `*` marks the active one. |
 | `/retry` | Send your last message again and replace the answer. Uses the current model, so `/model other` then `/retry` compares models. |
 | `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
+| `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
 | `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
 | `/edit-model [name]` | Change a model. |
 | `/remove-model [name]` | Remove a model. |
@@ -227,6 +236,31 @@ terminals use Alt+Enter or Ctrl+J.
 **Alt on macOS:** in Terminal.app and iTerm2, Alt+Enter needs "Use Option as
 Meta key" (Terminal.app: Settings → Profiles → Keyboard; iTerm2: Profiles →
 Keys → Left Option key: Esc+). Ctrl+J always works.
+
+### Reasoning models
+
+Models like DeepSeek-R1, Qwen3, Gemma 4 or gpt-oss think before they answer.
+By default you only see "thinking…" until the answer starts. With
+`/thinking on` the app shows the thinking dimmed, with a line at the left,
+and the answer below:
+
+```
+[deepseek] ❯ Is 1001 prime?
+Thinking
+│ 1001 = 7 × 143 = 7 × 11 × 13, so it has other divisors.
+
+No. 1001 = 7 × 11 × 13.
+```
+
+`/thinking off` hides it again. The choice is saved in the config. Whether
+a model thinks at all is often a server setting (for example Ollama's
+`think` option).
+
+The thinking is never kept in the conversation: it isn't sent back to the
+model, `/copy` copies only the answer, and one-shot mode prints only the
+answer. It is recognised whether the server sends it as `reasoning_content`
+(DeepSeek, vLLM, llama.cpp), as `reasoning` (OpenRouter, Ollama) or as
+`<think>…</think>` at the start of the reply.
 
 ### Copying replies
 

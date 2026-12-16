@@ -9,6 +9,7 @@ mod input;
 mod sse;
 #[cfg(test)]
 mod test_support;
+mod think;
 mod wizard;
 
 use std::io::{self, IsTerminal, Read};
@@ -175,6 +176,7 @@ fn chat(loaded: &config::Loaded) -> anyhow::Result<()> {
         config: loaded.config.clone(),
         config_path: loaded.path.clone(),
         interactive: terminal && stdout_terminal,
+        color,
         interrupts,
         ui: terminal.then(|| Box::new(wizard::TerminalUi::new()) as Box<dyn wizard::Ui>),
     };
