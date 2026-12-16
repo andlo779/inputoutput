@@ -106,11 +106,24 @@ the Homebrew tap once `--version` exists.
       quotes for spaces, `~/`, trailing punctuation ignored, Tab completes
       paths, text files up to 1 MB; a bad mention sends nothing. Also in
       one-shot mode (`src/attach.rs`).
-- [ ] Keyboard shortcut for the model picker (e.g. Alt+M, maybe F2 for macOS
-      terminals without "Option as Meta"); keeps the text typed so far.
-      Deferred by the user once; `/model` covers it for now.
-
-### Larger
+- [ ] Input history across sessions: keep what the user typed (not the
+      replies) so Up/Down and Ctrl+R find inputs from earlier sessions, like
+      a shell's history. XDG state folder: `$XDG_STATE_HOME/inputoutput/history`
+      (default `~/.local/state/inputoutput/history`), 0600 permissions;
+      reedline's `FileBackedHistory` can write the file (keeps the last
+      500). The user wants it; decide with them whether it's on by default
+      and the setting to turn it off (everything typed, including pasted
+      secrets, lands on disk). Changes the original "session only" decision
+      for input history; the conversation itself stays session-only unless
+      `/save`d.
+- [x] Keyboard shortcut for the model picker: Ctrl+X (the user's choice).
+      reedline reports it as a host command (`Input::ChooseModel`); the
+      picker runs and the typed text stays in the editor. Chosen because it
+      is unbound in reedline (the user didn't want to replace any existing
+      key: Alt+M and Ctrl+O already have functions) and works in every
+      terminal; Alt keys need Option-as-Alt on macOS, which would block
+      typing `@`, `[`, `{`, `|` on a Swedish layout. Ctrl+M is Enter in
+      most terminals.
 - [x] Formatted replies: each answer line streams in raw and is redrawn
       formatted when complete (cursor up over its wrapped rows, clear,
       print; lines taller than the screen stay raw). Headings, bold, italic,
