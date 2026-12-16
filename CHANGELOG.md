@@ -10,6 +10,10 @@ All notable changes to inputoutput. The format follows
 
 - Syntax colours in code blocks for about 220 languages. They use your
   terminal theme's colours, so they suit light and dark themes.
+- `/compact` summarises the conversation so far to make room in the
+  model's context; your last 2 exchanges stay word for word. With
+  `/thinking on` the summary is shown dimmed; `/compact all` includes the
+  last exchanges too, and a few more words say what matters most.
 - Tools: models can look up your local date and time
   (`get_current_datetime`) when a question needs it, shown as "⚙ checked
   the date and time". Uses standard OpenAI function calling; models whose

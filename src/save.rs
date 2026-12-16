@@ -88,6 +88,10 @@ pub fn markdown(history: &[Message], now: &ZonedDateTime) -> String {
     );
     for m in history {
         let (who, text) = match m.role {
+            // A /compact summary: shown as such, without its
+            // acknowledgement.
+            Role::User if m.summary => ("Summary of the earlier conversation", typed(m)),
+            Role::Assistant if m.summary => continue,
             Role::User => ("You", typed(m)),
             // Tool rounds are how the answer came about, not part of the
             // conversation as the user sees it.

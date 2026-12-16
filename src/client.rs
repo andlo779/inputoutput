@@ -45,6 +45,10 @@ pub struct Message {
     /// for `/save`; never sent.
     #[serde(skip)]
     pub model: Option<String>,
+    /// Part of a `/compact` summary (the summary, or the model's
+    /// acknowledgement of it). Kept for `/save`; never sent.
+    #[serde(skip)]
+    pub summary: bool,
 }
 
 impl Message {
@@ -56,6 +60,7 @@ impl Message {
             tool_call_id: None,
             typed: None,
             model: None,
+            summary: false,
         }
     }
 }

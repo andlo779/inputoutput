@@ -23,6 +23,22 @@ use crate::wizard::{self, ListModels, Ui};
 /// tools, so the model has to answer.
 const MAX_TOOL_ROUNDS: usize = 5;
 
+/// Exchanges `/compact` keeps word for word (the user's choice);
+/// `/compact all` keeps none.
+const COMPACT_KEEP: usize = 2;
+
+/// Below this (estimated) size, summarising isn't worth a request: a
+/// summary wouldn't be shorter.
+const MIN_COMPACT_TOKENS: usize = 500;
+
+/// What `/compact` asks the model for.
+const COMPACT_PROMPT: &str = "Summarise our conversation so far, so that we can continue \
+it with only your summary instead of the messages. Keep everything still needed: what I \
+want and my preferences; decisions made and why; facts, names, numbers, file names and \
+code that matter; open questions and next steps. Leave out greetings and small talk. \
+Make it as short as possible while keeping what's needed: compact notes in the language \
+of our conversation.";
+
 /// Conversation history for the current session only.
 #[derive(Debug, Default)]
 pub struct Session {
@@ -54,6 +70,40 @@ impl Session {
         self.last_sent = None;
         self.typed = None;
         self.last_typed = None;
+    }
+
+    /// Where the part `/compact` keeps starts: the last
+    /// `COMPACT_KEEP` exchanges stay as they are, or nothing with `all`.
+    /// `None` if there is nothing (new) to summarise.
+    pub fn compact_split(&self, all: bool) -> Option<usize> {
+        if all {
+            let anything = self.history.iter().any(|m| !m.summary);
+            return anything.then_some(self.history.len());
+        }
+        let starts: Vec<usize> = self
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == Role::User && !m.summary)
+            .map(|(i, _)| i)
+            .collect();
+        let split = *starts.iter().rev().nth(COMPACT_KEEP - 1)?;
+        // Only a previous summary before it: nothing new to summarise.
+        let older = self.history[..split].iter().any(|m| !m.summary);
+        older.then_some(split)
+    }
+
+    /// Replace the history before `split` by `summary` (an exchange: the
+    /// summary, and `model`'s acknowledgement, so roles keep alternating).
+    pub fn replace_with_summary(&mut self, split: usize, summary: &str, model: &str) {
+        let kept = self.history.split_off(split);
+        self.history = summary_exchange(summary, model).to_vec();
+        self.history.extend(kept);
+        // /retry still works if the last turn was kept.
+        self.last_sent = self.last_sent.take().and_then(|(text, start)| {
+            let start = start.filter(|s| *s >= split)?;
+            Some((text, Some(start - split + 2)))
+        });
     }
 
     /// The next message sent was typed as `typed` (before files were
@@ -334,6 +384,8 @@ pub enum Command {
     Save(Option<String>),
     /// Set up or change what models are told about the user.
     Profile,
+    /// Summarise the older conversation; optional focus.
+    Compact(Option<String>),
     /// Input history across sessions: `on`, `off` or `clear`.
     History(Option<String>),
     /// Optional model name given after the command.
@@ -367,6 +419,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "format" => Command::Format(arg),
         "save" => Command::Save(arg),
         "profile" => Command::Profile,
+        "compact" => Command::Compact(arg),
         "history" => Command::History(arg),
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
@@ -444,6 +497,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/compact",
+        description: "summarise the older conversation (all: everything; or what matters most)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/clear",
         description: "start a new conversation",
         takes_model: false,
@@ -474,6 +532,7 @@ Commands:
   /add-model            add a model connection (wizard)
   /edit-model [name]    change a model connection
   /remove-model [name]  remove a model connection
+  /compact [all] [focus]  summarise the older conversation (all: everything)
   /clear                start a new conversation
   /help                 show this help
   /exit                 quit (or press Ctrl+D)
@@ -603,6 +662,9 @@ impl Repl<'_> {
                 Some(Command::Format(what)) => self.toggle(&FORMAT, what.as_deref(), &mut out)?,
                 Some(Command::Save(file)) => self.save(&session, file.as_deref(), &mut out)?,
                 Some(Command::Profile) => self.wizard(&mut out, Self::profile, None)?,
+                Some(Command::Compact(focus)) => {
+                    self.compact(&mut session, focus.as_deref(), &mut out)?
+                }
                 Some(Command::History(what)) => {
                     self.history(what.as_deref(), &mut input, &mut out)?
                 }
@@ -722,6 +784,130 @@ impl Repl<'_> {
             "Choose one with /model."
         };
         writeln!(out, "No model selected. {hint}\n")
+    }
+
+    /// `/compact`: replace all but the last exchanges by the model's
+    /// summary of them. Nothing changes if it's stopped or fails.
+    fn compact(
+        &mut self,
+        session: &mut Session,
+        focus: Option<&str>,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let Some(model) = self.config.active() else {
+            return self.no_model(out);
+        };
+        // "/compact all [focus]" includes the last exchanges.
+        let (all, focus) = match focus {
+            Some("all") => (true, None),
+            Some(f) => match f.strip_prefix("all ") {
+                Some(rest) => (true, Some(rest.trim()).filter(|r| !r.is_empty())),
+                None => (false, Some(f)),
+            },
+            None => (false, None),
+        };
+        let all_hint = "/compact all includes them too.";
+        let Some(split) = session.compact_split(all) else {
+            if all || session.history().is_empty() {
+                return writeln!(out, "Nothing to compact yet.\n");
+            }
+            return writeln!(
+                out,
+                "Nothing to compact yet: the last {COMPACT_KEEP} exchanges are kept word \
+                 for word.\n{all_hint}\n"
+            );
+        };
+        let older = &session.history()[..split];
+        let before = estimate_tokens(older);
+        if before < MIN_COMPACT_TOKENS {
+            // Not worth asking the model: the summary wouldn't be shorter.
+            let size = short_count(before);
+            return if all {
+                writeln!(
+                    out,
+                    "Only about {size} tokens in the conversation, too little to compact.\n"
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Only about {size} tokens before your last {COMPACT_KEEP} exchanges, too \
+                     little to compact.\n{all_hint}\n"
+                )
+            };
+        }
+        let api_key = model.api_key();
+        let model = self.config.request_model(model);
+        let model = model.as_ref();
+
+        let shown = older
+            .iter()
+            .filter(|m| matches!(m.role, Role::User | Role::Assistant) && !m.content.is_empty())
+            .count();
+        let mut request = older.to_vec();
+        let mut prompt = COMPACT_PROMPT.to_string();
+        if let Some(focus) = focus {
+            prompt.push_str(&format!(" Pay special attention to: {focus}"));
+        }
+        request.push(Message::new(Role::User, prompt));
+
+        writeln!(out, "Summarising {shown} messages…")?;
+        // Shown only to those who want to see the model work (/thinking).
+        let show = self.config.show_thinking();
+        let mut view = ReplyView::new(self.interactive, show, self.color, None);
+        view.thinking_label = "Summary";
+        view.start(out)?;
+        let mut write_err = None;
+        self.interrupts.capture();
+        let result = self.rt.block_on(async {
+            let stream = self
+                .client
+                .stream(model, api_key.as_deref(), &request, &[], |d| {
+                    // The summary is shown like thinking; the model's own
+                    // thinking about it isn't.
+                    if let Delta::Text(text) = d
+                        && write_err.is_none()
+                    {
+                        write_err = view.delta(Delta::Thinking(text), out).err();
+                    }
+                });
+            tokio::select! {
+                r = stream => Some(r),
+                () = self.interrupts.next() => None,
+            }
+        });
+        self.interrupts.release();
+        if let Some(e) = write_err {
+            return Err(e);
+        }
+        view.end(out)?;
+
+        let summary = match result {
+            None => return writeln!(out, "[compacting stopped, nothing changed]\n"),
+            Some(Err(e)) => return writeln!(out, "error: {e}\nNothing was changed.\n"),
+            Some(Ok(answer)) => answer.text.trim().to_string(),
+        };
+        if summary.is_empty() {
+            return writeln!(out, "The model gave no summary; nothing changed.\n");
+        }
+        let after = estimate_tokens(&summary_exchange(&summary, &model.name));
+        if after >= before {
+            // Short conversations don't shrink; replacing would only cost.
+            return writeln!(
+                out,
+                "\nThe summary isn't shorter than the messages it would replace \
+                 (about {} → {} tokens), so nothing changed.\n",
+                short_count(before),
+                short_count(after)
+            );
+        }
+        session.replace_with_summary(split, &summary, &model.name);
+        let s = if shown == 1 { "" } else { "s" };
+        writeln!(
+            out,
+            "\nCompacted {shown} message{s} into a summary (about {} → {} tokens).\n",
+            short_count(before),
+            short_count(after)
+        )
     }
 
     /// Replace the last turn with a new reply to the same message.
@@ -1329,6 +1515,9 @@ fn pick<'c>(
 /// Prints a streamed reply: the "thinking…" indicator, the model's
 /// thinking (dimmed, with a margin) and the answer.
 struct ReplyView {
+    /// The heading above the dimmed thinking ("Thinking", or "Summary"
+    /// for `/compact`).
+    thinking_label: &'static str,
     /// "thinking…" is on screen.
     indicator: bool,
     /// Show "thinking…" while waiting (again after each tool round).
@@ -1374,6 +1563,7 @@ impl ReplyView {
             held_rows: 0,
             screen: screen.unwrap_or((0, 0)),
             line: String::new(),
+            thinking_label: "Thinking",
             indicator,
             use_indicator: indicator,
             show_thinking,
@@ -1403,7 +1593,7 @@ impl ReplyView {
                 }
                 if self.phase == Phase::Waiting {
                     self.clear_indicator(out)?;
-                    writeln!(out, "{}", self.dim.apply_to("Thinking"))?;
+                    writeln!(out, "{}", self.dim.apply_to(self.thinking_label))?;
                     self.phase = Phase::Thinking;
                 }
                 self.thinking_text(text, out)?;
@@ -1584,6 +1774,53 @@ impl ReplyView {
             writeln!(out)?;
         }
         Ok(())
+    }
+}
+
+/// The exchange that replaces the summarised messages: the summary, and
+/// `model`'s acknowledgement, so roles keep alternating.
+fn summary_exchange(summary: &str, model: &str) -> [Message; 2] {
+    [
+        Message {
+            typed: Some(summary.to_string()),
+            summary: true,
+            ..Message::new(
+                Role::User,
+                format!(
+                    "Summary of our conversation so far (it replaces the earlier \
+                     messages):\n\n{summary}"
+                ),
+            )
+        },
+        Message {
+            model: Some(model.to_string()),
+            summary: true,
+            ..Message::new(Role::Assistant, "Thanks, I'll continue from this summary.")
+        },
+    ]
+}
+
+/// A rough token count for messages: about 4 characters per token.
+fn estimate_tokens(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| {
+            m.content.chars().count()
+                + m.tool_calls
+                    .iter()
+                    .map(|c| c.function.arguments.len() + 20)
+                    .sum::<usize>()
+        })
+        .sum::<usize>()
+        .div_ceil(4)
+}
+
+/// `950`, `6.1k`, `12k`.
+fn short_count(n: usize) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..10_000 => format!("{:.1}k", n as f64 / 1000.0),
+        _ => format!("{}k", n / 1000),
     }
 }
 
@@ -1841,6 +2078,248 @@ mod tests {
             view(false, &[Tool("checked the date and time"), Text("Hi")]),
             format!("thinking…{clear}⚙ checked the date and time\nthinking…{clear}Hi\n")
         );
+    }
+
+    fn exchange(n: usize) -> [Message; 2] {
+        [
+            Message::new(Role::User, format!("q{n}")),
+            from_mock(&format!("a{n}")),
+        ]
+    }
+
+    #[test]
+    fn compact_keeps_the_last_two_exchanges() {
+        let mut s = Session::new();
+        assert_eq!(s.compact_split(false), None);
+        assert_eq!(s.compact_split(true), None);
+        s.history.extend(exchange(1));
+        s.history.extend(exchange(2));
+        assert_eq!(s.compact_split(false), None, "only the kept exchanges");
+        // "all" includes them.
+        assert_eq!(s.compact_split(true), Some(4));
+        s.history.extend(exchange(3));
+        assert_eq!(s.compact_split(false), Some(2));
+
+        // The last message can be retried after compacting.
+        s.last_sent = Some(("q3".into(), Some(4)));
+        s.replace_with_summary(2, "We talked about q1.", "mock");
+        let contents: Vec<&str> = s.history.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            [
+                "Summary of our conversation so far (it replaces the earlier messages):\n\n\
+                 We talked about q1.",
+                "Thanks, I'll continue from this summary.",
+                "q2",
+                "a2",
+                "q3",
+                "a3"
+            ]
+        );
+        assert!(s.history[0].summary && s.history[1].summary);
+        assert_eq!(s.history[1].role, Role::Assistant, "roles keep alternating");
+        assert_eq!(s.take_retry().as_deref(), Some("q3"));
+        assert_eq!(s.history.len(), 4);
+
+        // A summary alone before the kept part: nothing new to compact.
+        s.history.extend(exchange(4));
+        assert_eq!(s.compact_split(false), None);
+        s.history.extend(exchange(5));
+        assert_eq!(s.compact_split(false), Some(4));
+    }
+
+    #[test]
+    fn retry_of_a_summarised_turn_is_gone() {
+        let mut s = Session::new();
+        for n in 1..=3 {
+            s.history.extend(exchange(n));
+        }
+        s.last_sent = Some(("q1".into(), Some(0)));
+        s.replace_with_summary(2, "sum", "mock");
+        assert_eq!(s.take_retry(), None);
+    }
+
+    /// Answers "reply N" (N messages received), or a summary when asked
+    /// for one.
+    struct Summariser;
+    impl Respond for Summariser {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let last = messages.last().unwrap()["content"].as_str().unwrap();
+            let text = if last.starts_with("Summarise our conversation") {
+                let focus = last
+                    .split("Pay special attention to: ")
+                    .nth(1)
+                    .unwrap_or("-");
+                let summary = format!("SUMMARY of {} messages, focus {focus}", messages.len() - 1);
+                if focus == "verbose" {
+                    summary.repeat(200)
+                } else {
+                    summary
+                }
+            } else if last.starts_with("story") {
+                // About 750 tokens.
+                "Once upon a time ".repeat(180)
+            } else {
+                format!("reply {}", messages.len())
+            };
+            let sse = format!("{}{DONE_EVENT}", delta_event(&text));
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+        }
+    }
+
+    #[test]
+    fn compact_command_replaces_older_messages() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(Summariser)
+                .mount(&server)
+                .await;
+            server
+        });
+        let fx = Fixture::new(&format!(
+            r#"{{"active_model": "a", "show_thinking": true, "models": [{{"name": "a", "base_url": "{}", "model": "m"}}]}}"#,
+            server.uri()
+        ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("chat.md");
+        // A long first message, so the summary is smaller than it.
+        let long = format!("one {}", "word ".repeat(600));
+        let out = fx.run_plain(&format!(
+            "{long}\ntwo\n/compact\nthree\n/compact the numbers\nfour\n/save {}\n",
+            file.display()
+        ));
+        assert!(
+            out.contains("Nothing to compact yet: the last 2 exchanges are kept word for word."),
+            "{out}"
+        );
+        assert!(
+            out.contains("Summarising 2 messages…\nSummary\n│ SUMMARY of 2 messages"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Compacted 2 messages into a summary (about "),
+            "{out}"
+        );
+        assert!(out.contains("focus the numbers"), "{out}");
+
+        // After compacting (the first /compact had nothing to do), "four"
+        // is sent with the summary exchange, then the last two exchanges
+        // word for word.
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        let last: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        let contents: Vec<String> = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["content"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(contents.len(), 7, "{contents:?}");
+        assert!(
+            contents[0].contains("SUMMARY of 2 messages, focus the numbers"),
+            "{contents:?}"
+        );
+        assert_eq!(
+            contents[2..],
+            ["two", "reply 3", "three", "reply 5", "four"].map(String::from)
+        );
+
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            saved.contains("## Summary of the earlier conversation\n\nSUMMARY of 2 messages"),
+            "{saved}"
+        );
+        assert!(!saved.contains("Thanks, I'll continue"), "{saved}");
+    }
+
+    #[test]
+    fn compact_keeps_short_conversations_as_they_are() {
+        let (rt, server, fx) = summariser_fixture(false);
+        let out = fx.run_plain("hi\nhey\nyo\n/compact\n/compact all\n/retry\n");
+        assert!(
+            out.contains(
+                "Only about 3 tokens before your last 2 exchanges, too little to compact.\n\
+                 /compact all includes them too."
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("tokens in the conversation, too little to compact."),
+            "{out}"
+        );
+        // The model wasn't even asked; /retry still works.
+        assert!(out.contains("Retrying: yo"), "{out}");
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        assert_eq!(requests.len(), 4, "3 messages and the retry");
+    }
+
+    #[test]
+    fn compact_all_includes_the_last_exchanges() {
+        let (rt, server, fx) = summariser_fixture(true);
+        // One big answer: the story is in the last 2 exchanges.
+        let out = fx.run_plain("story please\n/compact\n/compact all\nand now?\n");
+        assert!(
+            out.contains(
+                "Nothing to compact yet: the last 2 exchanges are kept word for word.\n\
+                 /compact all includes them too."
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Summarising 2 messages…"), "{out}");
+        assert!(out.contains("Compacted 2 messages into a summary"), "{out}");
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        let last: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        let roles: Vec<&str> = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "user"],
+            "summary, ack, new message"
+        );
+        assert!(
+            last["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("SUMMARY of 2")
+        );
+    }
+
+    #[test]
+    fn compact_keeps_everything_if_the_summary_is_longer() {
+        let (_rt, _server, fx) = summariser_fixture(true);
+        let out = fx.run_plain("story please\n/compact all verbose\n");
+        assert!(
+            out.contains("The summary isn't shorter than the messages it would replace"),
+            "{out}"
+        );
+        assert!(out.contains("so nothing changed."), "{out}");
+    }
+
+    /// A server with `Summariser`, and a config using it (`/thinking` as
+    /// given).
+    fn summariser_fixture(show_thinking: bool) -> (Runtime, MockServer, Fixture) {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(Summariser)
+                .mount(&server)
+                .await;
+            server
+        });
+        let fx = Fixture::new(&format!(
+            r#"{{"active_model": "a", "show_thinking": {show_thinking},
+                "models": [{{"name": "a", "base_url": "{}", "model": "m"}}]}}"#,
+            server.uri()
+        ));
+        (rt, server, fx)
     }
 
     #[tokio::test]

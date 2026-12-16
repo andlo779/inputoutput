@@ -246,6 +246,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
 | `/edit-model [name]` | Change a model. |
 | `/remove-model [name]` | Remove a model. |
+| `/compact [all] [focus]` | Replace all but the last 2 exchanges (`all`: everything) by a summary, to make room (see below). |
 | `/clear` | Start a new conversation. |
 | `/help` | Show commands and keys. |
 | `/exit` | Quit (Ctrl+D also works). |
@@ -350,6 +351,38 @@ Everything else you type is stored, including text you paste into a
 message. `/history off` keeps inputs for the current session only (saved
 in the config), `/history clear` deletes what is stored, and `/history`
 shows where the file is.
+
+### Long conversations
+
+Every message sends the whole conversation to the model again: models
+have no memory of their own between messages. A model can only take in so
+much (its *context window*); beyond that, servers drop the oldest messages.
+Ollama does that silently, and its default window is small unless you
+raise it (`OLLAMA_CONTEXT_LENGTH`).
+
+`/compact` makes room: the model summarises the conversation so far, and
+the summary replaces everything except your last 2 messages and their
+answers, which stay word for word:
+
+```
+[local] ❯ /compact
+Summarising 26 messages…
+
+Compacted 26 messages into a summary (about 6.1k → 0.2k tokens).
+```
+
+With `/thinking on` you also see the summary itself, dimmed like the
+thinking, so you can check what was kept.
+
+`/compact all` summarises everything, including the last 2 exchanges:
+useful when a recent answer is the big part, say a long story or a large
+piece of code. A few more words tell the model what matters most
+(`/compact keep the SQL queries`, `/compact all keep the ending`).
+
+Compacting pays off for long conversations. Below about 500 tokens, the
+app says there's too little to compact without asking the model. If you
+stop it with Ctrl+C, it fails, or the summary isn't shorter than the
+messages, nothing changes. For a new topic, `/clear` is usually the better choice.
 
 ### Saving conversations
 
