@@ -87,12 +87,15 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
     if loaded.created {
         eprintln!("Created a default config: {}", loaded.path.display());
     }
-    let Some(model) = loaded.config.active() else {
+    let Some(active) = loaded.config.active() else {
         anyhow::bail!(
             "no model selected. Use -m NAME, or choose one with /model in the chat (config: {})",
             loaded.path.display()
         );
     };
+    // With the user's profile in its instructions, if it shares it.
+    let model = loaded.config.request_model(active);
+    let model = model.as_ref();
 
     // Files mentioned with @path go along with the question.
     let base = std::env::current_dir().context("could not read the current folder")?;

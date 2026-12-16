@@ -12,7 +12,7 @@ use dialoguer::theme::ColorfulTheme;
 use dialoguer::{Confirm, Input, Select};
 
 use crate::client;
-use crate::config::ModelConfig;
+use crate::config::{ModelConfig, Profile, Units};
 
 /// `Ok(None)` means the user cancelled.
 pub type Answer<T> = io::Result<Option<T>>;
@@ -42,11 +42,24 @@ pub type ListModels<'a> = dyn FnMut(&ModelConfig) -> Result<Vec<String>, String>
 /// Last entry of the model list: type the ID by hand instead.
 const TYPE_MODEL_ID: &str = "Type a model ID…";
 
+#[cfg(test)]
 pub fn ask_model(
     ui: &mut dyn Ui,
     existing: Option<&ModelConfig>,
     taken: &[&str],
     list_models: &mut ListModels,
+) -> Answer<ModelConfig> {
+    ask_model_sharing(ui, existing, taken, list_models, false)
+}
+
+/// Like `ask_model`; `ask_share`: also ask whether the model gets the
+/// user's profile (only when there is one).
+pub fn ask_model_sharing(
+    ui: &mut dyn Ui,
+    existing: Option<&ModelConfig>,
+    taken: &[&str],
+    list_models: &mut ListModels,
+    ask_share: bool,
 ) -> Answer<ModelConfig> {
     let editing = existing.is_some();
     let mut m = existing.cloned().unwrap_or_else(|| ModelConfig {
@@ -57,6 +70,7 @@ pub fn ask_model(
         api_key_env: None,
         temperature: None,
         system_prompt: None,
+        share_profile: None,
     });
 
     // Name
@@ -114,13 +128,142 @@ pub fn ask_model(
         return Ok(None);
     }
 
+    // Profile
+    if ask_share {
+        let Some(share) = ui.confirm(
+            "Share your profile (name, language, …) with this model?",
+            m.shares_profile(),
+        )?
+        else {
+            return Ok(None);
+        };
+        m.share_profile = (!share).then_some(false);
+    }
+
     ui.note("");
     for line in summary(&m) {
         ui.note(&line);
     }
+    if ask_share {
+        let shared = if m.shares_profile() {
+            "shared"
+        } else {
+            "not shared"
+        };
+        ui.note(&format!("  Profile:       {shared}"));
+    }
     match ui.confirm("Save this model?", true)? {
         Some(true) => Ok(Some(m)),
         _ => Ok(None),
+    }
+}
+
+/// The answer to "set up a profile?" at startup.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProfileOffer {
+    Yes,
+    NotNow,
+    Never,
+}
+
+/// Ask once at startup whether to set up a profile.
+pub fn offer_profile(ui: &mut dyn Ui) -> Answer<ProfileOffer> {
+    ui.note(
+        "Models answer better when they know a little about you, like your \
+         language, units and where you live (e.g. for holidays and formats).",
+    );
+    let items = [
+        "Yes, set up a profile".to_string(),
+        "Not now".to_string(),
+        "No, and don't ask again".to_string(),
+    ];
+    Ok(ui
+        .select("Set up a short profile?", &items, 0)?
+        .map(|i| match i {
+            0 => ProfileOffer::Yes,
+            1 => ProfileOffer::NotNow,
+            _ => ProfileOffer::Never,
+        }))
+}
+
+/// The profile questions, pre-filled with `existing`. Every answer may be
+/// empty.
+pub fn ask_profile(ui: &mut dyn Ui, existing: Option<&Profile>) -> Answer<Profile> {
+    let old = existing.cloned().unwrap_or_default();
+    ui.note(
+        "Everything is optional: leave a field empty to skip it. Only what you \
+         fill in is sent, and only to models that share your profile.",
+    );
+    let mut text = |prompt: &str, current: &Option<String>| -> Answer<Option<String>> {
+        let answer = ui.text(prompt, current.as_deref().unwrap_or(""))?;
+        Ok(answer.map(|a| Some(a.trim().to_string()).filter(|a| !a.is_empty())))
+    };
+    let Some(name) = text("Your name", &old.name)? else {
+        return Ok(None);
+    };
+    let Some(language) = text(
+        "Language for answers (empty = the language you write in)",
+        &old.language,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(region) = text("Where you live (country or region)", &old.region)? else {
+        return Ok(None);
+    };
+    let mut items: Vec<String> = Units::ALL
+        .iter()
+        .map(|u| capitalized(u.describe()))
+        .collect();
+    items.push("No preference".into());
+    let default = old
+        .units
+        .and_then(|u| Units::ALL.iter().position(|x| *x == u))
+        .unwrap_or(0);
+    let Some(i) = ui.select("Units", &items, default)? else {
+        return Ok(None);
+    };
+    let units = Units::ALL.get(i).copied();
+    let mut text = |prompt: &str, current: &Option<String>| -> Answer<Option<String>> {
+        let answer = ui.text(prompt, current.as_deref().unwrap_or(""))?;
+        Ok(answer.map(|a| Some(a.trim().to_string()).filter(|a| !a.is_empty())))
+    };
+    let Some(about) = text(
+        "Anything else models should know (e.g. holidays, date format, your work)",
+        &old.about,
+    )?
+    else {
+        return Ok(None);
+    };
+    let profile = Profile {
+        name,
+        language,
+        units,
+        region,
+        about,
+    };
+
+    ui.note("");
+    let shown = |v: &Option<String>| v.clone().unwrap_or_else(|| "–".into());
+    ui.note(&format!("  Name:      {}", shown(&profile.name)));
+    ui.note(&format!("  Language:  {}", shown(&profile.language)));
+    ui.note(&format!("  Lives in:  {}", shown(&profile.region)));
+    ui.note(&format!(
+        "  Units:     {}",
+        profile.units.map_or("–", Units::describe)
+    ));
+    ui.note(&format!("  Other:     {}", shown(&profile.about)));
+    match ui.confirm("Save this profile?", true)? {
+        Some(true) => Ok(Some(profile)),
+        _ => Ok(None),
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -526,6 +669,106 @@ mod tests {
         Err("not supported".into())
     }
 
+    #[test]
+    fn profile_questions() {
+        let mut ui = ScriptedUi::new([
+            A::Text("Alex"),
+            A::Text(""),
+            A::Text(" Sweden "),
+            A::Pick(0),
+            A::Text("We celebrate Christmas on 24 December."),
+            A::Yes,
+        ]);
+        let p = ask_profile(&mut ui, None).unwrap().unwrap();
+        assert_eq!(p.name.as_deref(), Some("Alex"));
+        assert_eq!(p.language, None, "empty = left out");
+        assert_eq!(p.region.as_deref(), Some("Sweden"));
+        assert_eq!(p.units, Some(Units::Metric));
+        assert!(
+            ui.log.iter().any(|l| l.contains("Name:      Alex")),
+            "{:?}",
+            ui.log
+        );
+
+        // Changing it: pre-filled; "No preference" removes the units.
+        let mut ui = ScriptedUi::new([
+            A::Text("Alex"),
+            A::Text("Swedish"),
+            A::Text("Sweden"),
+            A::Pick(3),
+            A::Text(""),
+            A::Yes,
+        ]);
+        let changed = ask_profile(&mut ui, Some(&p)).unwrap().unwrap();
+        assert!(
+            ui.log.contains(&"text Your name [Alex]".to_string()),
+            "{:?}",
+            ui.log
+        );
+        assert!(
+            ui.log
+                .iter()
+                .any(|l| l.starts_with("select Units") && l.ends_with("default=0"))
+        );
+        assert_eq!(changed.units, None);
+        assert_eq!(changed.language.as_deref(), Some("Swedish"));
+        assert_eq!(changed.about, None);
+
+        // Ctrl+C or "no" saves nothing.
+        let mut ui = ScriptedUi::new([A::Cancel]);
+        assert_eq!(ask_profile(&mut ui, None).unwrap(), None);
+    }
+
+    #[test]
+    fn startup_offer_choices() {
+        for (pick, want) in [
+            (0, ProfileOffer::Yes),
+            (1, ProfileOffer::NotNow),
+            (2, ProfileOffer::Never),
+        ] {
+            let mut ui = ScriptedUi::new([A::Pick(pick)]);
+            assert_eq!(offer_profile(&mut ui).unwrap(), Some(want));
+        }
+    }
+
+    #[test]
+    fn model_wizard_asks_about_sharing_only_with_a_profile() {
+        let mut no_list = |_: &ModelConfig| Err("none".to_string());
+        let answers = || {
+            vec![
+                A::Text("x"),
+                A::Text("http://h/v1"),
+                A::Pick(2), // no API key
+                A::Text("m"),
+                A::Text(""),
+                A::Text(""),
+            ]
+        };
+        let mut with = answers();
+        with.extend([A::No, A::Yes]);
+        let mut ui = ScriptedUi::new(with);
+        let m = ask_model_sharing(&mut ui, None, &[], &mut no_list, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.share_profile, Some(false));
+        assert!(
+            ui.log
+                .iter()
+                .any(|l| l.contains("Profile:       not shared")),
+            "{:?}",
+            ui.log
+        );
+
+        let mut without = answers();
+        without.push(A::Yes);
+        let mut ui = ScriptedUi::new(without);
+        let m = ask_model_sharing(&mut ui, None, &[], &mut no_list, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.share_profile, None);
+        assert!(!ui.log.iter().any(|l| l.contains("Share your profile")));
+    }
+
     fn existing() -> ModelConfig {
         ModelConfig {
             name: "old".into(),
@@ -535,6 +778,7 @@ mod tests {
             api_key_env: None,
             temperature: Some(0.5),
             system_prompt: Some("Be kind.".into()),
+            share_profile: None,
         }
     }
 
@@ -562,6 +806,7 @@ mod tests {
                 api_key_env: None,
                 temperature: None,
                 system_prompt: None,
+                share_profile: None,
             }
         );
         assert!(

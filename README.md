@@ -150,6 +150,7 @@ is created with permissions `0600`, because it can contain API keys.
 | `api_key_env` | no | Name of an environment variable that holds the key. Used when `api_key` is not set. |
 | `temperature` | no | 0 to 2. Lower is more focused, higher more varied. Left out = server default. |
 | `system_prompt` | no | Instructions sent before the conversation, e.g. the tone or language of the answers. |
+| `share_profile` | no | `false`: this model doesn't get your profile (see [Your profile](#your-profile)). Default: it does. |
 
 These settings sit next to `active_model` instead of in a model entry:
 
@@ -158,6 +159,8 @@ These settings sit next to `active_model` instead of in a model entry:
 | `show_thinking` | `false` | Show the thinking of reasoning models. `/thinking on` / `off` changes it. |
 | `format_replies` | `true` | Format Markdown in replies. `/format on` / `off` changes it. |
 | `save_input_history` | `true` | Keep your inputs across sessions. `/history on` / `off` changes it. |
+| `profile` | none | What models are told about you; set up with `/profile` (see below). |
+| `ask_for_profile` | `true` | `false` after you chose "don't ask again" for the profile question at startup. |
 | `history_size` | `1000` | How many inputs the history keeps (1 to 1000000); the oldest go first. |
 
 Without any key, requests are sent without authentication, which is what
@@ -233,6 +236,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/retry` | Send your last message again and replace the answer. Uses the current model, so `/model other` then `/retry` compares models. |
 | `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
 | `/save [file]` | Save the conversation as a Markdown file (see below). |
+| `/profile` | Set up or change what models are told about you (see below). |
 | `/history [on\|off\|clear]` | Keep your inputs across sessions, or only for this one; `clear` deletes them (see below). |
 | `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
 | `/format [on\|off]` | Turn formatting of replies on or off (saved in the config). |
@@ -269,6 +273,39 @@ terminals use Alt+Enter or Ctrl+J.
 **Alt on macOS:** in Terminal.app and iTerm2, Alt+Enter needs "Use Option as
 Meta key" (Terminal.app: Settings → Profiles → Keyboard; iTerm2: Profiles →
 Keys → Left Option key: Esc+). Ctrl+J always works.
+
+### Your profile
+
+Models don't know who you are or where you live, so they fall back on
+American habits: Christmas is on the 25th, distances in miles. A short
+profile fixes that. On the first start the app offers to set one up (you
+can also decline for good); `/profile` sets it up or changes it any time.
+Every question can be left empty:
+
+| Question | Example |
+|---|---|
+| Your name | Alex |
+| Language for answers | Swedish |
+| Where you live (country or region) | Sweden |
+| Units | metric, US customary, UK imperial, or no preference |
+| Anything else | We celebrate Christmas on 24 December. I use 24-hour time. |
+
+What you fill in is added to the instructions of each conversation. A
+model that shouldn't get it (say, a cloud service, while your local model
+may) can be excluded: answer "no" to *Share your profile* in `/edit-model`,
+or set `"share_profile": false` for it. The profile is stored in the config
+file:
+
+```jsonc
+"profile": {
+  "name": "Alex",
+  "region": "Sweden",
+  "units": "metric",
+  "about": "We celebrate Christmas on 24 December."
+}
+```
+
+The profile doesn't tell a model today's date; that is planned as a tool.
 
 ### Input history
 

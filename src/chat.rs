@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use crate::attach;
 use crate::client::{Client, ClientError, Message, Role};
 use crate::clipboard;
-use crate::config::{self, Config, Edit, ModelConfig};
+use crate::config::{self, Config, Edit, ModelConfig, Profile};
 use crate::input::{Input, InputSource};
 use crate::markdown;
 use crate::save;
@@ -273,6 +273,8 @@ pub enum Command {
     Format(Option<String>),
     /// Save the conversation; optional file name.
     Save(Option<String>),
+    /// Set up or change what models are told about the user.
+    Profile,
     /// Input history across sessions: `on`, `off` or `clear`.
     History(Option<String>),
     /// Optional model name given after the command.
@@ -305,6 +307,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "thinking" => Command::Thinking(arg),
         "format" => Command::Format(arg),
         "save" => Command::Save(arg),
+        "profile" => Command::Profile,
         "history" => Command::History(arg),
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
@@ -362,6 +365,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/profile",
+        description: "what models are told about you (name, language, …)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/history",
         description: "input history across sessions (on/off/clear)",
         takes_model: false,
@@ -400,6 +408,7 @@ Commands:
   /retry                send the last message again (to the current model)
   /copy [code]          copy the last reply (or its last code block)
   /save [file]          save the conversation as Markdown
+  /profile              what models are told about you (name, language, …)
   /history [on|off|clear]  keep inputs across sessions, or delete them
   /thinking [on|off]    show or hide the thinking of reasoning models
   /format [on|off]      turn formatting of replies (Markdown) on or off
@@ -494,6 +503,11 @@ impl Repl<'_> {
         if self.config.active().is_none() && !self.config.models.is_empty() {
             self.choose_at_startup(&mut out)?;
         }
+        // Once, in a terminal, until the user sets up a profile or says
+        // "never" (`/profile` works any time).
+        if self.interactive && self.ui.is_some() && self.config.offer_profile() {
+            self.wizard(&mut out, Self::offer_profile, None)?;
+        }
         loop {
             input.set_model_names(&names(&self.config));
             let text = match input.read(&prompt(self.config.active()), &mut out)? {
@@ -529,6 +543,7 @@ impl Repl<'_> {
                 }
                 Some(Command::Format(what)) => self.toggle(&FORMAT, what.as_deref(), &mut out)?,
                 Some(Command::Save(file)) => self.save(&session, file.as_deref(), &mut out)?,
+                Some(Command::Profile) => self.wizard(&mut out, Self::profile, None)?,
                 Some(Command::History(what)) => {
                     self.history(what.as_deref(), &mut input, &mut out)?
                 }
@@ -584,6 +599,9 @@ impl Repl<'_> {
             return self.no_model(out);
         };
         let api_key = model.api_key();
+        // With the user's profile in its instructions, if it shares it.
+        let model = self.config.request_model(model);
+        let model = model.as_ref();
 
         // Markdown is formatted only with colours in a terminal of known
         // size (needed to redraw a finished line).
@@ -958,7 +976,8 @@ impl Repl<'_> {
         list: &mut ListModels,
     ) -> io::Result<WizardResult> {
         let taken: Vec<&str> = config.models.iter().map(|m| m.name.as_str()).collect();
-        let Some(model) = wizard::ask_model(ui, None, &taken, list)? else {
+        let Some(model) = wizard::ask_model_sharing(ui, None, &taken, list, has_profile(config))?
+        else {
             return Ok(WizardResult::Cancelled);
         };
         let switch = match config.active() {
@@ -975,6 +994,48 @@ impl Repl<'_> {
             edits.push(OwnedEdit::SetActive(model.name));
         }
         Ok(WizardResult::Save { edits, done })
+    }
+
+    /// "Set up a profile?" at startup.
+    fn offer_profile(
+        config: &Config,
+        ui: &mut dyn Ui,
+        _: Option<String>,
+        list: &mut ListModels,
+    ) -> io::Result<WizardResult> {
+        match wizard::offer_profile(ui)? {
+            Some(wizard::ProfileOffer::Yes) => Self::profile(config, ui, None, list),
+            Some(wizard::ProfileOffer::Never) => Ok(WizardResult::Save {
+                edits: vec![OwnedEdit::SetFlag("ask_for_profile", false)],
+                done: "Okay, you won't be asked again. /profile sets one up any time.".into(),
+            }),
+            // Asked again next time.
+            Some(wizard::ProfileOffer::NotNow) | None => Ok(WizardResult::Message(
+                "No profile for now. /profile sets one up any time.".into(),
+            )),
+        }
+    }
+
+    /// `/profile`: what models are told about the user.
+    fn profile(
+        config: &Config,
+        ui: &mut dyn Ui,
+        _: Option<String>,
+        _: &mut ListModels,
+    ) -> io::Result<WizardResult> {
+        let Some(profile) = wizard::ask_profile(ui, config.profile.as_ref())? else {
+            return Ok(WizardResult::Cancelled);
+        };
+        let done = if profile.is_empty() {
+            "Your profile is empty: models are told nothing about you."
+        } else {
+            "Saved your profile. Models get it with each conversation \
+             (/edit-model turns that off per model)."
+        };
+        Ok(WizardResult::Save {
+            edits: vec![OwnedEdit::SetProfile(profile)],
+            done: done.into(),
+        })
     }
 
     fn edit_model(
@@ -996,7 +1057,9 @@ impl Repl<'_> {
             .map(|m| m.name.as_str())
             .filter(|n| *n != old.name)
             .collect();
-        let Some(new) = wizard::ask_model(ui, Some(old), &taken, list)? else {
+        let Some(new) =
+            wizard::ask_model_sharing(ui, Some(old), &taken, list, has_profile(config))?
+        else {
             return Ok(WizardResult::Cancelled);
         };
         let mut edits = vec![OwnedEdit::Update {
@@ -1133,6 +1196,8 @@ pub enum OwnedEdit {
     Add(ModelConfig),
     Update { name: String, model: ModelConfig },
     Remove(String),
+    SetProfile(Profile),
+    SetFlag(&'static str, bool),
 }
 
 impl OwnedEdit {
@@ -1142,8 +1207,15 @@ impl OwnedEdit {
             OwnedEdit::Add(m) => Edit::AddModel(m),
             OwnedEdit::Update { name, model } => Edit::UpdateModel { name, model },
             OwnedEdit::Remove(n) => Edit::RemoveModel(n),
+            OwnedEdit::SetProfile(p) => Edit::SetProfile(p),
+            OwnedEdit::SetFlag(key, value) => Edit::SetFlag(key, *value),
         }
     }
+}
+
+/// The user filled in a profile (so models can be asked to share it).
+fn has_profile(config: &Config) -> bool {
+    config.profile.as_ref().is_some_and(|p| !p.is_empty())
 }
 
 enum Picked<'c> {
@@ -1453,6 +1525,7 @@ mod tests {
             api_key_env: None,
             temperature: None,
             system_prompt: None,
+            share_profile: None,
         }
     }
 
@@ -1807,13 +1880,23 @@ mod tests {
         }
 
         fn run_with(&self, input: &str, ui: Option<Box<dyn Ui>>) -> String {
+            self.run_as(input, ui, false)
+        }
+
+        /// As in a real terminal (`interactive`): e.g. the profile question
+        /// at startup.
+        fn run_interactive(&self, input: &str, answers: Vec<A>) -> String {
+            self.run_as(input, Some(Box::new(ScriptedUi::new(answers))), true)
+        }
+
+        fn run_as(&self, input: &str, ui: Option<Box<dyn Ui>>, interactive: bool) -> String {
             let (_tx, interrupts) = Interrupts::manual();
             let mut repl = Repl {
                 rt: &self.rt,
                 client: &self.client,
                 config: config::load(&self.path).unwrap(),
                 config_path: self.path.clone(),
-                interactive: false,
+                interactive,
                 color: false,
                 interrupts,
                 ui,
@@ -2019,6 +2102,68 @@ mod tests {
   ]
 }
 "#;
+
+    #[test]
+    fn profile_is_offered_once_at_startup() {
+        let fx = Fixture::new(r#"{"active_model": "", "models": []}"#);
+        // "Not now": nothing saved, asked again next time.
+        let out = fx.run_interactive("", vec![A::Pick(1)]);
+        assert!(out.contains("No profile for now."), "{out}");
+        assert!(fx.config().offer_profile());
+
+        // "Never": saved, not asked again (no scripted answer left).
+        let out = fx.run_interactive("", vec![A::Pick(2)]);
+        assert!(out.contains("you won't be asked again"), "{out}");
+        assert_eq!(fx.config().ask_for_profile, Some(false));
+        fx.run_interactive("", vec![]);
+
+        // /profile still works.
+        let answers = vec![
+            A::Text("Alex"),
+            A::Text(""),
+            A::Text("Sweden"),
+            A::Pick(0),
+            A::Text(""),
+            A::Yes,
+        ];
+        let out = fx.run_interactive("/profile\n", answers);
+        assert!(out.contains("Saved your profile."), "{out}");
+        let profile = fx.config().profile.unwrap();
+        assert_eq!(profile.region.as_deref(), Some("Sweden"));
+        // Never asked without a terminal.
+        let fresh = Fixture::new("{}");
+        fresh.run("", vec![]);
+    }
+
+    #[test]
+    fn the_profile_reaches_models_that_share_it() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&format!(
+            r#"{{
+  "active_model": "a",
+  "profile": {{"region": "Sweden", "about": "Christmas is on 24 December."}},
+  "models": [
+    {{"name": "a", "base_url": "{u}", "model": "m", "system_prompt": "Be brief."}},
+    {{"name": "b", "base_url": "{u}", "model": "m", "share_profile": false}}
+  ]
+}}"#,
+            u = server.uri()
+        ));
+        fx.run_plain("days to Christmas?\n/model b\nand now?\n");
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        let system = |i: usize| -> Option<String> {
+            let body: Value = serde_json::from_slice(&requests[i].body).unwrap();
+            let first = &body["messages"][0];
+            (first["role"] == "system").then(|| first["content"].as_str().unwrap().to_string())
+        };
+        let a = system(0).unwrap();
+        assert!(a.starts_with("Be brief.\n\nAbout the user"), "{a}");
+        assert!(a.contains("- Lives in: Sweden"), "{a}");
+        assert!(a.contains("Christmas is on 24 December."), "{a}");
+        // "b" doesn't share it (and has no system prompt of its own).
+        assert_eq!(system(1), None);
+    }
 
     #[test]
     fn save_writes_the_conversation() {

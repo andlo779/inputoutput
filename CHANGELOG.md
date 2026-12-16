@@ -10,6 +10,10 @@ All notable changes to inputoutput. The format follows
 
 - Syntax colours in code blocks for about 220 languages. They use your
   terminal theme's colours, so they suit light and dark themes.
+- A profile tells models about you: name, language for answers, where you
+  live, units and anything else (e.g. "we celebrate Christmas on 24
+  December"). Offered once at the first start, `/profile` changes it any
+  time; per model, `share_profile` decides whether it gets the profile.
 - Your inputs are kept across sessions, like a shell's history: Up and
   Ctrl+R find what you typed before. Stored in
   `~/.local/state/inputoutput/history` (owner-only). `/history off` keeps

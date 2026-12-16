@@ -137,6 +137,7 @@ mod tests {
             api_key_env: None,
             temperature: None,
             system_prompt: None,
+            share_profile: None,
         }
     }
 

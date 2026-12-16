@@ -89,6 +89,12 @@ pub struct Config {
     /// How many inputs the history keeps; `None` means 1000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_size: Option<usize>,
+    /// What models are told about the user (`/profile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
+    /// `false`: the user chose "never" for the profile question at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_for_profile: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,9 +113,131 @@ pub struct ModelConfig {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// Send the user's profile to this model; `None` means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_profile: Option<bool>,
+}
+
+impl ModelConfig {
+    /// Whether this model gets the user's profile (default: yes).
+    pub fn shares_profile(&self) -> bool {
+        self.share_profile.unwrap_or(true)
+    }
+}
+
+/// What the user tells models about themselves (`/profile`). Every field is
+/// optional; only what is filled in is sent.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Profile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Language for answers, e.g. "Swedish".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Units>,
+    /// Country or region, e.g. "Sweden".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Anything else, in the user's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Units {
+    Metric,
+    /// US customary (miles, pounds, °F).
+    Us,
+    /// UK imperial (miles, stones, °C).
+    Uk,
+}
+
+impl Units {
+    pub const ALL: [Units; 3] = [Units::Metric, Units::Us, Units::Uk];
+
+    /// For people and models alike.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Units::Metric => "metric (km, kg, °C)",
+            Units::Us => "US customary (miles, pounds, °F)",
+            Units::Uk => "UK imperial (miles, stones, °C)",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Units::Metric => "metric",
+            Units::Us => "us",
+            Units::Uk => "uk",
+        }
+    }
+}
+
+impl Profile {
+    /// Nothing filled in.
+    pub fn is_empty(&self) -> bool {
+        self == &Profile::default()
+    }
+
+    /// The profile as instructions for the model; `None` if it is empty.
+    pub fn instructions(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        let mut add = |label: &str, value: Option<&str>| {
+            if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                lines.push(format!("- {label}: {v}"));
+            }
+        };
+        add("Name", self.name.as_deref());
+        add("Lives in", self.region.as_deref());
+        add(
+            "Preferred language for answers (unless they write in another one)",
+            self.language.as_deref(),
+        );
+        add("Units", self.units.map(Units::describe));
+        add("Notes", self.about.as_deref());
+        if lines.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "About the user (use this where it matters, e.g. for holidays, \
+             units and formats; don't repeat it back):\n{}",
+            lines.join("\n")
+        ))
+    }
 }
 
 impl Config {
+    /// `model` as it is sent: its system prompt extended by the user's
+    /// profile, if there is one and the model shares it.
+    pub fn request_model<'m>(&self, model: &'m ModelConfig) -> std::borrow::Cow<'m, ModelConfig> {
+        let profile = self
+            .profile
+            .as_ref()
+            .filter(|_| model.shares_profile())
+            .and_then(Profile::instructions);
+        match profile {
+            None => std::borrow::Cow::Borrowed(model),
+            Some(profile) => {
+                let system = match model.system_prompt.as_deref().map(str::trim) {
+                    Some(own) if !own.is_empty() => format!("{own}\n\n{profile}"),
+                    _ => profile,
+                };
+                std::borrow::Cow::Owned(ModelConfig {
+                    system_prompt: Some(system),
+                    ..model.clone()
+                })
+            }
+        }
+    }
+
+    /// Offer the profile wizard at startup: no profile yet, and the user
+    /// didn't say "never".
+    pub fn offer_profile(&self) -> bool {
+        self.profile.is_none() && self.ask_for_profile != Some(false)
+    }
+
     /// Whether to show the thinking of reasoning models (default: no).
     pub fn show_thinking(&self) -> bool {
         self.show_thinking.unwrap_or(false)
@@ -323,6 +451,8 @@ pub enum Edit<'a> {
     RemoveModel(&'a str),
     /// Set a top-level on/off setting, e.g. `show_thinking`.
     SetFlag(&'a str, bool),
+    /// Replace the `profile` object.
+    SetProfile(&'a Profile),
 }
 
 /// Apply `edits` to the file at `path` and return the new config.
@@ -415,19 +545,36 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
                 }
             }
             Edit::RemoveModel(name) => find(name)?.remove(),
+            Edit::SetProfile(profile) => {
+                let s = |v: &Option<String>| {
+                    v.as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(CstInputValue::from)
+                };
+                let fields: Vec<(String, CstInputValue)> = [
+                    ("name", s(&profile.name)),
+                    ("language", s(&profile.language)),
+                    ("units", profile.units.map(|u| u.key().into())),
+                    ("region", s(&profile.region)),
+                    ("about", s(&profile.about)),
+                ]
+                .into_iter()
+                .filter_map(|(k, v)| Some((k.to_string(), v?)))
+                .collect();
+                let value = CstInputValue::Object(fields);
+                match obj.get("profile") {
+                    Some(prop) => prop.set_value(value),
+                    None => {
+                        let at = after_active_model(&obj);
+                        obj.insert(at, "profile", value);
+                    }
+                }
+            }
             Edit::SetFlag(key, value) => match obj.get(key) {
                 Some(prop) => prop.set_value(CstInputValue::Bool(value)),
                 None => {
-                    // Right after "active_model", where people look.
-                    let at = obj
-                        .properties()
-                        .iter()
-                        .position(|p| {
-                            p.name()
-                                .and_then(|n| n.decoded_value().ok())
-                                .is_some_and(|n| n == "active_model")
-                        })
-                        .map_or(0, |i| i + 1);
+                    let at = after_active_model(&obj);
                     obj.insert(at, key, CstInputValue::Bool(value));
                 }
             },
@@ -437,6 +584,19 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, String> {
 }
 
 /// The known fields of a model entry in file order; `None` = not set.
+/// Where a new top-level setting goes: right after "active_model", where
+/// people look.
+fn after_active_model(obj: &jsonc_parser::cst::CstObject) -> usize {
+    obj.properties()
+        .iter()
+        .position(|p| {
+            p.name()
+                .and_then(|n| n.decoded_value().ok())
+                .is_some_and(|n| n == "active_model")
+        })
+        .map_or(0, |i| i + 1)
+}
+
 fn model_fields(m: &ModelConfig) -> Vec<(&'static str, Option<jsonc_parser::cst::CstInputValue>)> {
     use jsonc_parser::cst::CstInputValue;
     let s = |v: &Option<String>| v.as_deref().map(CstInputValue::from);
@@ -451,6 +611,7 @@ fn model_fields(m: &ModelConfig) -> Vec<(&'static str, Option<jsonc_parser::cst:
             m.temperature.map(|t| CstInputValue::Number(t.to_string())),
         ),
         ("system_prompt", s(&m.system_prompt)),
+        ("share_profile", m.share_profile.map(CstInputValue::Bool)),
     ]
 }
 
@@ -502,6 +663,7 @@ mod tests {
             api_key_env: None,
             temperature: None,
             system_prompt: None,
+            share_profile: None,
         }
     }
 
@@ -656,6 +818,108 @@ mod tests {
         );
     }
 
+    fn christmas_profile() -> Profile {
+        Profile {
+            name: Some("Alex".into()),
+            language: None,
+            units: Some(Units::Metric),
+            region: Some("Sweden".into()),
+            about: Some("We celebrate Christmas on 24 December.".into()),
+        }
+    }
+
+    #[test]
+    fn profile_becomes_instructions() {
+        assert_eq!(Profile::default().instructions(), None);
+        let blank = Profile {
+            name: Some("  ".into()),
+            ..Profile::default()
+        };
+        assert_eq!(blank.instructions(), None);
+        let text = christmas_profile().instructions().unwrap();
+        assert!(text.starts_with("About the user"), "{text}");
+        assert!(
+            text.ends_with(
+                "- Name: Alex\n- Lives in: Sweden\n- Units: metric (km, kg, °C)\n\
+                 - Notes: We celebrate Christmas on 24 December."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn profile_goes_into_the_system_prompt_if_shared() {
+        let mut cfg = Config {
+            profile: Some(christmas_profile()),
+            ..Config::default()
+        };
+        let mut own = model("a");
+        own.system_prompt = Some("Answer briefly.".into());
+        let sent = cfg.request_model(&own);
+        let system = sent.system_prompt.as_deref().unwrap();
+        assert!(
+            system.starts_with("Answer briefly.\n\nAbout the user"),
+            "{system}"
+        );
+        assert!(system.contains("Christmas on 24 December"));
+
+        let mut bare = model("b");
+        bare.system_prompt = None;
+        assert!(
+            cfg.request_model(&bare)
+                .system_prompt
+                .as_deref()
+                .unwrap()
+                .starts_with("About the user")
+        );
+
+        // Not shared, or no profile: the model as it is.
+        let mut private = model("c");
+        private.share_profile = Some(false);
+        assert_eq!(*cfg.request_model(&private), private);
+        cfg.profile = None;
+        assert_eq!(*cfg.request_model(&own), own);
+    }
+
+    #[test]
+    fn profile_offer_until_answered() {
+        let mut cfg = Config::default();
+        assert!(cfg.offer_profile());
+        cfg.ask_for_profile = Some(false);
+        assert!(!cfg.offer_profile(), "never");
+        cfg.ask_for_profile = None;
+        cfg.profile = Some(Profile::default());
+        assert!(!cfg.offer_profile(), "answered, even if empty");
+    }
+
+    #[test]
+    fn profile_and_sharing_are_saved() {
+        let out = apply_edits(DEFAULT_TEMPLATE, &[Edit::SetProfile(&christmas_profile())]).unwrap();
+        assert!(
+            out.contains("\"active_model\": \"gpt-4o-mini\",\n  \"profile\": {"),
+            "{out}"
+        );
+        let cfg = parse(&out).unwrap();
+        assert_eq!(cfg.profile, Some(christmas_profile()));
+        assert!(out.contains("\"units\": \"metric\""), "{out}");
+
+        // Replaced as a whole: cleared fields disappear.
+        let smaller = Profile {
+            language: Some("Swedish".into()),
+            ..Profile::default()
+        };
+        let out = apply_edits(&out, &[Edit::SetProfile(&smaller)]).unwrap();
+        assert_eq!(parse(&out).unwrap().profile, Some(smaller));
+        assert_eq!(out.matches("\"profile\"").count(), 1, "{out}");
+
+        // Per model.
+        let mut m = model("x");
+        m.share_profile = Some(false);
+        let out = apply_edits("{}", &[Edit::AddModel(&m)]).unwrap();
+        assert!(!parse(&out).unwrap().models[0].shares_profile());
+        assert!(parse(r#"{"profile": {"units": "parsecs"}}"#).is_err());
+    }
+
     #[test]
     fn history_size_has_a_default_and_limits() {
         assert_eq!(parse("{}").unwrap().history_size(), 1000);
@@ -789,6 +1053,7 @@ mod tests {
             api_key_env: None,
             temperature: Some(0.2),
             system_prompt: Some("Answer briefly.".into()),
+            share_profile: None,
         }
     }
 
