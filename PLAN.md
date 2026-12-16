@@ -190,13 +190,20 @@ the oldest messages beyond its `num_ctx` (small by default).
       marked `~`. Writing time = first piece to end, summed over tool
       rounds; measured in `Client::stream` (`Answer::first_piece`,
       `elapsed`), collected in `Session::last_stats`.
-- [ ] Token display: show how full the context is, e.g.
-      `[local · 3.2k tokens] ❯`, from the server's `usage` numbers (now
-      requested and parsed, see answer statistics: `prompt_tokens` +
-      `completion_tokens` of the last request is the context in use). Warn when a conversation gets
-      close to the model's limit, pointing to `/compact` and `/clear`. The
-      limit isn't in the OpenAI API: maybe a per-model `"context_window"`
-      setting, or what a server reports (Ollama's `/api/show`).
+- [x] Token display, in the prompt (the user's choice): `[local ·
+      3.2k/32k] ❯` after the first answer, only in a terminal. Used =
+      `prompt_tokens + completion_tokens` of the last request (else an
+      estimate, `~`; after `/compact` an estimate until the next reply).
+      Limit: per-model `context_window`, else asked from the server once
+      per model and session after a reply (2 s each): `/v1/models`
+      (`max_model_len` vLLM, `context_length` OpenRouter, `context_window`
+      Groq), llama.cpp `/props` `n_ctx`, Ollama `/api/ps` `context_length`
+      (the user's server; the real `num_ctx`), LM Studio `/api/v0/models`.
+      Names match ignoring case and Ollama's `:latest`; with exactly one
+      model loaded in Ollama, that one is used (it just answered). The
+      user's config ID didn't match `qwen4:latest` exactly at first.
+      Yellow warning once at 80 %, 95 % and over 100 % ("may drop the
+      oldest messages"), reset by `/clear` and `/compact`.
 - [x] `/compact [focus]`: the model summarises all but the last 2
       exchanges (the user's choice), using the current model without tools
       and a prompt asking for goals, preferences, decisions, facts, names,
