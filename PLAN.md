@@ -181,10 +181,19 @@ Every request sends the whole conversation (the APIs are stateless); the
 model only sees what fits its context window, and Ollama silently drops
 the oldest messages beyond its `num_ctx` (small by default).
 
+- [x] Answer statistics (the user asked for the speed after answers):
+      `/stats on|off` (default off, the user's choice; `show_stats`) shows
+      "452 tokens · 7.5 s · 60 tok/s · first token after 0.4 s" dimmed
+      after each complete answer. Counts from `usage` (requested with
+      `"stream_options": {"include_usage": true}`; a server rejecting that
+      is asked again without and remembered); without counts an estimate
+      marked `~`. Writing time = first piece to end, summed over tool
+      rounds; measured in `Client::stream` (`Answer::first_piece`,
+      `elapsed`), collected in `Session::last_stats`.
 - [ ] Token display: show how full the context is, e.g.
-      `[local · 3.2k tokens] ❯`, from the server's `usage` numbers (with
-      streaming: `"stream_options": {"include_usage": true}`; servers that
-      send none: an estimate, or nothing). Warn when a conversation gets
+      `[local · 3.2k tokens] ❯`, from the server's `usage` numbers (now
+      requested and parsed, see answer statistics: `prompt_tokens` +
+      `completion_tokens` of the last request is the context in use). Warn when a conversation gets
       close to the model's limit, pointing to `/compact` and `/clear`. The
       limit isn't in the OpenAI API: maybe a per-model `"context_window"`
       setting, or what a server reports (Ollama's `/api/show`).
