@@ -188,10 +188,25 @@ the oldest messages beyond its `num_ctx` (small by default).
       close to the model's limit, pointing to `/compact` and `/clear`. The
       limit isn't in the OpenAI API: maybe a per-model `"context_window"`
       setting, or what a server reports (Ollama's `/api/show`).
-- [ ] `/compact`: have the model summarise the conversation so far and
-      continue with the summary instead of the full history (like agent
-      tools' compaction); maybe offered automatically near the limit.
-      Decide with the user what is kept verbatim (e.g. the last turns).
+- [x] `/compact [focus]`: the model summarises all but the last 2
+      exchanges (the user's choice), using the current model without tools
+      and a prompt asking for goals, preferences, decisions, facts, names,
+      numbers, files, code and open questions, in the conversation's
+      language. The summary streams in dimmed like thinking (heading
+      "Summary"), but only with `/thinking on` (the user's choice: most
+      users don't care about it). `/compact all [focus]` includes the last
+      exchanges (the user's case: a 2000-word story was in them, so plain
+      `/compact` had only ~61 tokens to work with). Below ~500 estimated
+      tokens it says "too little to compact" without asking the model; the history becomes summary +
+      acknowledgement (roles keep alternating; Gemma's template requires
+      it) + the kept exchanges. Ctrl+C or an error changes nothing;
+      `/retry` still works if the last turn was kept. Only replaces if the
+      summary exchange is smaller than the messages (the user's first try:
+      a short chat grew from ~222 to ~247 tokens); the prompt also asks for
+      brevity. `/save` shows "Summary
+      of the earlier conversation". Token numbers are estimates (4
+      characters per token) until the token display exists. Not done:
+      offering it automatically near the limit (needs the token display).
 
 ### Tools (function calling)
 The user wants to build out tooling: the model asks inputoutput for
