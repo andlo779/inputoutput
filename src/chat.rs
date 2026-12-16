@@ -13,6 +13,7 @@ use crate::client::{Client, ClientError, Message, Role};
 use crate::clipboard;
 use crate::config::{self, Config, Edit, ModelConfig};
 use crate::input::{Input, InputSource};
+use crate::markdown;
 use crate::think::Delta;
 use crate::wizard::{self, ListModels, Ui};
 
@@ -476,10 +477,17 @@ impl Repl<'_> {
         };
         let api_key = model.api_key();
 
+        // Markdown is formatted only with colours in a terminal of known
+        // size (needed to redraw a finished line).
+        let screen = console::Term::stdout()
+            .size_checked()
+            .filter(|_| self.interactive && self.color)
+            .map(|(rows, cols)| (usize::from(rows), usize::from(cols)));
         let mut view = ReplyView::new(
             self.interactive,
             self.interactive && self.config.show_thinking(),
             self.color,
+            screen,
         );
         view.start(out)?;
         let mut write_err = None;
@@ -959,6 +967,12 @@ struct ReplyView {
     /// The next thinking text starts a line (needs the margin).
     at_line_start: bool,
     ends_with_newline: bool,
+    /// Formats the answer's Markdown; `None` prints it as it is.
+    markdown: Option<markdown::Renderer>,
+    /// Terminal size (rows, columns), for redrawing a finished line.
+    screen: (usize, usize),
+    /// The answer's current line as printed so far (raw).
+    line: String,
 }
 
 #[derive(PartialEq)]
@@ -969,8 +983,17 @@ enum Phase {
 }
 
 impl ReplyView {
-    fn new(indicator: bool, show_thinking: bool, color: bool) -> Self {
+    /// `screen` (rows, columns) turns on Markdown formatting.
+    fn new(
+        indicator: bool,
+        show_thinking: bool,
+        color: bool,
+        screen: Option<(usize, usize)>,
+    ) -> Self {
         Self {
+            markdown: screen.map(|_| markdown::Renderer::new()),
+            screen: screen.unwrap_or((0, 0)),
+            line: String::new(),
             indicator,
             show_thinking,
             dim: console::Style::new().dim().force_styling(color),
@@ -1010,7 +1033,11 @@ impl ReplyView {
                     self.end_thinking(out)?;
                     self.phase = Phase::Answer;
                 }
-                write!(out, "{text}")?;
+                if self.markdown.is_some() {
+                    self.answer_text(text, out)?;
+                } else {
+                    write!(out, "{text}")?;
+                }
                 self.ends_with_newline = text.ends_with('\n');
             }
         }
@@ -1020,6 +1047,7 @@ impl ReplyView {
     /// The reply is over (complete, stopped or failed): end the last line.
     fn end(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.clear_indicator(out)?;
+        self.format_line(out)?;
         if self.phase == Phase::Thinking && self.wrote_thinking {
             writeln!(out)?;
         }
@@ -1027,6 +1055,48 @@ impl ReplyView {
             writeln!(out)?;
         }
         Ok(())
+    }
+
+    /// Print answer text raw; each finished line is redrawn formatted.
+    fn answer_text(&mut self, text: &str, out: &mut impl Write) -> io::Result<()> {
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                self.format_line(out)?;
+                writeln!(out)?;
+            }
+            if !part.is_empty() {
+                // Tabs have no fixed width; spaces can be measured.
+                let part = part.replace('\t', "    ");
+                write!(out, "{part}")?;
+                self.line.push_str(&part);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the current line (printed raw, maybe wrapped over several
+    /// rows) by its formatted form. The cursor is at the end of the line.
+    fn format_line(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let Some(renderer) = self.markdown.as_mut() else {
+            return Ok(());
+        };
+        let raw = std::mem::take(&mut self.line);
+        // Also for unchanged lines: the renderer tracks code blocks.
+        let formatted = renderer.line(&raw);
+        if formatted == raw {
+            return Ok(());
+        }
+        let (rows, cols) = self.screen;
+        let rows_up = console::measure_text_width(&raw).saturating_sub(1) / cols.max(1);
+        // Rows that scrolled off the screen can't be redrawn.
+        if rows_up + 1 >= rows {
+            return Ok(());
+        }
+        write!(out, "\r")?;
+        if rows_up > 0 {
+            write!(out, "\x1b[{rows_up}A")?;
+        }
+        write!(out, "\x1b[J{formatted}")
     }
 
     fn clear_indicator(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -1995,7 +2065,7 @@ mod tests {
 
     /// Feed `deltas` to a view and return what it printed.
     fn view(show_thinking: bool, deltas: &[Delta]) -> String {
-        let mut v = ReplyView::new(true, show_thinking, false);
+        let mut v = ReplyView::new(true, show_thinking, false, None);
         let mut out = Vec::new();
         v.start(&mut out).unwrap();
         for d in deltas {
@@ -2031,6 +2101,53 @@ mod tests {
         );
         // No thinking at all: as before.
         assert_eq!(view(true, &[Text("hi\n")]), format!("thinking…{clear}hi\n"));
+    }
+
+    #[test]
+    fn finished_lines_are_redrawn_formatted() {
+        use Delta::Text;
+        // A 10-column, 5-row terminal.
+        let mut v = ReplyView::new(false, false, true, Some((5, 10)));
+        let mut out = Vec::new();
+        for d in [
+            Text("# Ti"),
+            Text("tle\nplain\n**bold** and more words"),
+            Text("\n\tx\n"),
+            Text("```\n**x**\n```\n"),
+            Text("*end*"),
+        ] {
+            v.delta(d, &mut out).unwrap();
+        }
+        v.end(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let expected = [
+            // Streamed raw, then redrawn on its row.
+            "# Title\r\x1b[J\x1b[1mTitle\x1b[22m\n",
+            // Plain text needs no redraw.
+            "plain\n",
+            // 23 columns = 3 rows: up 2 rows, then redrawn.
+            "**bold** and more words\r\x1b[2A\x1b[J\x1b[1mbold\x1b[22m and more words\n",
+            // Tabs become spaces.
+            "    x\n",
+            // Code blocks: fences dimmed, code coloured, no formatting.
+            "```\r\x1b[J\x1b[2m```\x1b[22m\n",
+            "**x**\r\x1b[J\x1b[36m**x**\x1b[39m\n",
+            "```\r\x1b[J\x1b[2m```\x1b[22m\n",
+            // The last line without a newline is formatted at the end.
+            "*end*\r\x1b[J\x1b[3mend\x1b[23m\n",
+        ]
+        .concat();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn lines_taller_than_the_screen_stay_raw() {
+        let mut v = ReplyView::new(false, false, true, Some((3, 10)));
+        let mut out = Vec::new();
+        let long = format!("**{}**", "x".repeat(40));
+        v.delta(Delta::Text(&long), &mut out).unwrap();
+        v.end(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{long}\n"));
     }
 
     #[test]

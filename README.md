@@ -21,6 +21,8 @@ Blinking cursor waits,
   prompt. Switch with `/model` without losing the conversation.
 - Add, change and remove models from inside the app, or edit the config file
   by hand. Comments in the file are kept when the app saves it.
+- Replies are formatted: headings, **bold**, *italic*, lists, quotes,
+  links and coloured code.
 - Send files along with a message: `explain @src/main.rs`.
 - Reasoning models (DeepSeek-R1, Qwen3, Gemma 4, ...) can show their
   thinking dimmed before the answer (`/thinking on`).
@@ -176,6 +178,19 @@ inputoutput --help             # or -h: options and where the config file is
 
 Type a message and press Enter. While a reply streams in, Ctrl+C stops it;
 the part that arrived stays in the conversation.
+
+### Formatted replies
+
+Models answer in Markdown. The app shows it formatted: headings and
+`**bold**` in bold, `*italic*`, `~~strikethrough~~`, lists with `•`, quotes
+with a margin, `---` as a line, links as underlined text with the address
+after it, and code in colour. Code blocks keep their ``` fences (dimmed), so
+copying a block with the mouse gives valid Markdown.
+
+Each line appears as it streams in and is redrawn formatted once it is
+complete. Formatting is only used in an interactive terminal with colours:
+one-shot mode, piped output and `NO_COLOR=1` print the text exactly as the
+model wrote it, and `/copy` always copies that original text.
 
 ### Sending files
 

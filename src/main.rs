@@ -6,6 +6,7 @@ mod client;
 mod clipboard;
 mod config;
 mod input;
+mod markdown;
 mod sse;
 #[cfg(test)]
 mod test_support;
