@@ -125,8 +125,14 @@ the Homebrew tap once `--version` exists.
       terminal's 16 (the user's choice), so light and dark themes both work:
       a theme whose colours stand for terminal colour indexes. Unknown or
       missing language: cyan as before. Binary grew from 9.5 to 13.3 MB.
-- [ ] Still open from formatted replies: tables (aligned columns need the
-      whole table) and a setting to turn formatting off.
+- [x] Tables and an off-switch for formatted replies. Table rows are held
+      raw on screen (`markdown::Step::Hold`) and replaced by the aligned
+      table when it ends (rounded border like the banner, chosen by the
+      user; header bold, lines dimmed, `:--:` alignment,
+      inline formatting in cells); wider than the terminal: one row per
+      line. `/format on|off` saves `format_replies` (default on); `/format`
+      and `/thinking` share one `Toggle`, and `config::Edit::SetFlag`
+      saves any top-level on/off setting.
 - [x] Show the "thinking" of reasoning models (DeepSeek-R1, Qwen3, ...):
       hidden by default (the user's choice after trying it); with
       `/thinking on` / `"show_thinking": true` (saved) dimmed with a `│`
