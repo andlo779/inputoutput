@@ -89,11 +89,14 @@ pub fn markdown(history: &[Message], now: &ZonedDateTime) -> String {
     for m in history {
         let (who, text) = match m.role {
             Role::User => ("You", typed(m)),
+            // Tool rounds are how the answer came about, not part of the
+            // conversation as the user sees it.
+            Role::Assistant if m.content.trim().is_empty() && !m.tool_calls.is_empty() => continue,
             Role::Assistant => (
                 m.model.as_deref().unwrap_or("Assistant"),
                 m.content.as_str(),
             ),
-            Role::System => continue,
+            Role::System | Role::Tool => continue,
         };
         out.push_str(&format!("\n## {who}\n\n{}\n", text.trim_end()));
     }
@@ -204,6 +207,36 @@ mod tests {
              ## You\n\nexplain @a.rs\n\n\
              ## cloud\n\nIt defines `a`.\n"
         );
+    }
+
+    #[test]
+    fn tool_rounds_are_not_saved() {
+        let call = crate::client::ToolCall {
+            id: "c".into(),
+            kind: "function".into(),
+            function: crate::client::FunctionCall {
+                name: "get_current_datetime".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let history = [
+            user("What's the date?"),
+            Message {
+                tool_calls: vec![call],
+                ..answer("local", "")
+            },
+            Message {
+                tool_call_id: Some("c".into()),
+                ..Message::new(Role::Tool, "{\"date\":\"2026-12-16\"}")
+            },
+            answer("local", "Today is 2026-12-16."),
+        ];
+        let text = markdown(&history, &at("2026-12-16T14:30:00"));
+        assert!(
+            text.ends_with("## You\n\nWhat's the date?\n\n## local\n\nToday is 2026-12-16.\n"),
+            "{text}"
+        );
+        assert_eq!(text.matches("## local").count(), 1);
     }
 
     #[test]

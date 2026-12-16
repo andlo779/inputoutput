@@ -71,6 +71,7 @@ pub fn ask_model_sharing(
         temperature: None,
         system_prompt: None,
         share_profile: None,
+        tools: None,
     });
 
     // Name
@@ -779,6 +780,7 @@ mod tests {
             temperature: Some(0.5),
             system_prompt: Some("Be kind.".into()),
             share_profile: None,
+            tools: None,
         }
     }
 
@@ -807,6 +809,7 @@ mod tests {
                 temperature: None,
                 system_prompt: None,
                 share_profile: None,
+                tools: None,
             }
         );
         assert!(

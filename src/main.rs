@@ -13,6 +13,7 @@ mod sse;
 #[cfg(test)]
 mod test_support;
 mod think;
+mod tools;
 mod wizard;
 mod xdg;
 

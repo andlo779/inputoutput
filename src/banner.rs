@@ -138,6 +138,7 @@ mod tests {
             temperature: None,
             system_prompt: None,
             share_profile: None,
+            tools: None,
         }
     }
 

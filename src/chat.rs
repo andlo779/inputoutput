@@ -16,20 +16,27 @@ use crate::input::{Input, InputSource};
 use crate::markdown;
 use crate::save;
 use crate::think::Delta;
+use crate::tools;
 use crate::wizard::{self, ListModels, Ui};
+
+/// Most rounds of tool use for one message; the last round offers no
+/// tools, so the model has to answer.
+const MAX_TOOL_ROUNDS: usize = 5;
 
 /// Conversation history for the current session only.
 #[derive(Debug, Default)]
 pub struct Session {
     history: Vec<Message>,
-    /// The last message sent, for `/retry`, and whether its turn is still
-    /// at the end of the history (it isn't after an error).
-    last_sent: Option<(String, bool)>,
+    /// The last message sent, for `/retry`, and where its turn starts in
+    /// the history (`None` if it isn't there, e.g. after an error).
+    last_sent: Option<(String, Option<usize>)>,
     /// What the user typed for the next message, if it differs from what
     /// is sent (attached files); kept in the history for `/save`.
     typed: Option<String>,
     /// `typed` of the last message sent, for `/retry`.
     last_typed: Option<String>,
+    /// Models (by name) whose server rejected tools in this session.
+    no_tools: std::collections::HashSet<String>,
 }
 
 impl Session {
@@ -58,76 +65,126 @@ impl Session {
     /// The last message sent, with its turn removed from the history so it
     /// can be sent again. `None` if nothing was sent since the last clear.
     pub fn take_retry(&mut self) -> Option<String> {
-        let (text, in_history) = self.last_sent.take()?;
+        let (text, start) = self.last_sent.take()?;
         self.typed = self.last_typed.take();
-        if in_history {
-            // The user message and the (complete or partial) reply.
-            self.history.truncate(self.history.len().saturating_sub(2));
+        if let Some(start) = start {
+            // The user message, any tool rounds and the reply.
+            self.history.truncate(start);
         }
         Some(text)
     }
 
     /// Send `text` with the whole history, calling `on_delta` for each
-    /// piece of the reply as it arrives (thinking and answer). If `cancel`
-    /// completes first, the reply is stopped. Only the answer is kept in
-    /// the history; the thinking never is.
+    /// piece of the reply as it arrives (thinking, answer, tool use). If
+    /// `cancel` completes first, the reply is stopped. Only the answer is
+    /// kept in the history; the thinking never is.
+    ///
+    /// `tools` are offered to the model (OpenAI function calling). When it
+    /// calls some, they run, their results go back to it and it continues,
+    /// for at most `MAX_TOOL_ROUNDS` rounds. If the server rejects tools,
+    /// the request is sent again without them (and the model gets none for
+    /// the rest of the session).
     ///
     /// History afterwards:
-    /// - complete reply: user message + reply are kept
-    /// - cancelled: user message + the partial reply (what was shown) are
-    ///   kept; if nothing arrived yet, the turn is dropped
+    /// - complete reply: user message, tool rounds and reply are kept
+    /// - cancelled: the turn so far and the partial reply (what was shown)
+    ///   are kept; if no answer text arrived yet, the turn is dropped
     /// - error: the turn is dropped
+    // Each argument is a separate concern of one request; a struct for
+    // them would only move the list elsewhere.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send(
         &mut self,
         client: &Client,
         model: &ModelConfig,
         api_key: Option<&str>,
         text: &str,
+        tools: &[serde_json::Value],
         mut on_delta: impl FnMut(Delta),
         cancel: impl Future<Output = ()>,
     ) -> Result<Reply, ClientError> {
+        let start = self.history.len();
         let typed = self.typed.take();
         self.history.push(Message {
             typed: typed.clone(),
             ..Message::new(Role::User, text)
         });
-        let answer = |content: String| Message {
+        let from_model = |role: Role, content: String| Message {
             model: Some(model.name.clone()),
-            ..Message::new(Role::Assistant, content)
+            ..Message::new(role, content)
         };
+        tokio::pin!(cancel);
         let mut partial = String::new();
-        let result = {
-            let stream = client.stream(model, api_key, &self.history, |d| {
-                if let Delta::Text(text) = d {
-                    partial.push_str(text);
+        let mut round = 0;
+        let outcome = loop {
+            let offered = if round + 1 < MAX_TOOL_ROUNDS && !self.no_tools.contains(&model.name) {
+                tools
+            } else {
+                &[]
+            };
+            partial.clear();
+            let result = {
+                let stream = client.stream(model, api_key, &self.history, offered, |d| {
+                    if let Delta::Text(text) = d {
+                        partial.push_str(text);
+                    }
+                    on_delta(d);
+                });
+                tokio::select! {
+                    r = stream => Some(r),
+                    () = &mut cancel => None,
                 }
-                on_delta(d);
-            });
-            tokio::select! {
-                r = stream => Some(r),
-                () = cancel => None,
+            };
+            match result {
+                None => break None,
+                Some(Err(ClientError::ToolsUnsupported(_))) if !offered.is_empty() => {
+                    self.no_tools.insert(model.name.clone());
+                    on_delta(Delta::Note(
+                        "This model can't use tools here; answering without them.",
+                    ));
+                }
+                Some(Err(e)) => break Some(Err(e)),
+                Some(Ok(answer)) if answer.tool_calls.is_empty() => break Some(Ok(answer.text)),
+                Some(Ok(answer)) => {
+                    let calls = answer.tool_calls.clone();
+                    self.history.push(Message {
+                        tool_calls: answer.tool_calls,
+                        ..from_model(Role::Assistant, answer.text)
+                    });
+                    for call in &calls {
+                        let done = tools::run(call);
+                        on_delta(Delta::Tool(&done.label));
+                        self.history.push(Message {
+                            tool_call_id: Some(call.id.clone()),
+                            ..Message::new(Role::Tool, done.result)
+                        });
+                    }
+                    round += 1;
+                }
             }
         };
-        let (reply, kept) = match result {
+        let (reply, kept) = match outcome {
             Some(Ok(reply)) => {
-                self.history.push(answer(reply.clone()));
+                self.history
+                    .push(from_model(Role::Assistant, reply.clone()));
                 (Ok(Reply::Complete(reply)), true)
             }
             Some(Err(e)) => {
-                self.history.pop();
+                self.history.truncate(start);
                 (Err(e), false)
             }
             None => {
                 let kept = !partial.is_empty();
                 if kept {
-                    self.history.push(answer(partial.clone()));
+                    self.history
+                        .push(from_model(Role::Assistant, partial.clone()));
                 } else {
-                    self.history.pop();
+                    self.history.truncate(start);
                 }
                 (Ok(Reply::Cancelled(partial)), kept)
             }
         };
-        self.last_sent = Some((text.to_string(), kept));
+        self.last_sent = Some((text.to_string(), kept.then_some(start)));
         self.last_typed = typed;
         reply
     }
@@ -227,11 +284,13 @@ pub fn answer_once(
     let mut write_err = None;
     let mut ends_with_newline = true;
     interrupts.capture();
+    let tools = offered_tools(model);
     let result = rt.block_on(session.send(
         client,
         model,
         api_key.as_deref(),
         text,
+        &tools,
         |delta| {
             // Only the answer: the output may go to a file or a script.
             if let Delta::Text(text) = delta
@@ -618,11 +677,13 @@ impl Repl<'_> {
         view.start(out)?;
         let mut write_err = None;
         self.interrupts.capture();
+        let tools = offered_tools(model);
         let result = self.rt.block_on(session.send(
             self.client,
             model,
             api_key.as_deref(),
             text,
+            &tools,
             |delta| {
                 if write_err.is_none() {
                     write_err = view.delta(delta, out).err();
@@ -685,7 +746,7 @@ impl Repl<'_> {
             .history
             .iter()
             .rev()
-            .find(|m| m.role == Role::Assistant)
+            .find(|m| m.role == Role::Assistant && !m.content.is_empty())
         else {
             return writeln!(out, "Nothing to copy yet.\n");
         };
@@ -1213,6 +1274,15 @@ impl OwnedEdit {
     }
 }
 
+/// The tool definitions offered to `model` (none if it has tools off).
+fn offered_tools(model: &ModelConfig) -> Vec<serde_json::Value> {
+    if model.uses_tools() {
+        tools::definitions()
+    } else {
+        Vec::new()
+    }
+}
+
 /// The user filled in a profile (so models can be asked to share it).
 fn has_profile(config: &Config) -> bool {
     config.profile.as_ref().is_some_and(|p| !p.is_empty())
@@ -1261,6 +1331,8 @@ fn pick<'c>(
 struct ReplyView {
     /// "thinking…" is on screen.
     indicator: bool,
+    /// Show "thinking…" while waiting (again after each tool round).
+    use_indicator: bool,
     show_thinking: bool,
     dim: console::Style,
     phase: Phase,
@@ -1303,6 +1375,7 @@ impl ReplyView {
             screen: screen.unwrap_or((0, 0)),
             line: String::new(),
             indicator,
+            use_indicator: indicator,
             show_thinking,
             dim: console::Style::new().dim().force_styling(color),
             phase: Phase::Waiting,
@@ -1334,6 +1407,40 @@ impl ReplyView {
                     self.phase = Phase::Thinking;
                 }
                 self.thinking_text(text, out)?;
+            }
+            Delta::Tool(text) | Delta::Note(text) => {
+                self.clear_indicator(out)?;
+                // End what this round showed: its thinking or text.
+                match self.phase {
+                    Phase::Waiting => {}
+                    Phase::Thinking => {
+                        if self.wrote_thinking {
+                            writeln!(out)?;
+                        }
+                    }
+                    Phase::Answer => {
+                        self.format_line(out, true)?;
+                        if !self.ends_with_newline {
+                            writeln!(out)?;
+                        }
+                    }
+                }
+                let mark = if matches!(delta, Delta::Tool(_)) {
+                    "⚙ "
+                } else {
+                    ""
+                };
+                writeln!(out, "{}", self.dim.apply_to(format!("{mark}{text}")))?;
+                // Another round follows.
+                self.phase = Phase::Waiting;
+                self.wrote_thinking = false;
+                self.pending_newlines = 0;
+                self.at_line_start = true;
+                self.ends_with_newline = true;
+                if self.use_indicator {
+                    self.indicator = true;
+                    write!(out, "thinking…")?;
+                }
             }
             Delta::Text(text) => {
                 if self.phase != Phase::Answer {
@@ -1526,6 +1633,7 @@ mod tests {
             temperature: None,
             system_prompt: None,
             share_profile: None,
+            tools: None,
         }
     }
 
@@ -1564,8 +1672,175 @@ mod tests {
         m: &ModelConfig,
         text: &str,
     ) -> Result<Reply, ClientError> {
-        s.send(client, m, None, text, |_| {}, std::future::pending())
+        s.send(client, m, None, text, &[], |_| {}, std::future::pending())
             .await
+    }
+
+    /// Answers like a model with tools: asks for the date when tools are
+    /// offered, answers with it once it has the result. `tools_ok: false`
+    /// rejects requests with tools (like Ollama for some models); `greedy`
+    /// asks for a tool every time tools are offered.
+    struct ToolModel {
+        tools_ok: bool,
+        greedy: bool,
+    }
+    impl Respond for ToolModel {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let offered = body.get("tools").is_some();
+            if offered && !self.tools_ok {
+                return ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"error": {"message": "this model does not support tools"}}),
+                );
+            }
+            let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+            let sse = if offered && (self.greedy || last["role"] == "user") {
+                let call = serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                    "index": 0, "id": "call_9", "type": "function",
+                    "function": {"name": "get_current_datetime", "arguments": "{}"}}]}}]});
+                format!("data: {call}\n\n{DONE_EVENT}")
+            } else if last["role"] == "tool" {
+                let result: Value =
+                    serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                format!(
+                    "{}{DONE_EVENT}",
+                    delta_event(&format!("Today is {}.", result["date"].as_str().unwrap()))
+                )
+            } else {
+                format!("{}{DONE_EVENT}", delta_event("No tools needed."))
+            };
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+        }
+    }
+
+    async fn tool_server(tools_ok: bool, greedy: bool) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ToolModel { tools_ok, greedy })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Send with the real tools; returns the reply and what was shown.
+    async fn send_with_tools(
+        s: &mut Session,
+        client: &Client,
+        m: &ModelConfig,
+        text: &str,
+    ) -> (Result<Reply, ClientError>, Vec<String>) {
+        let mut seen = Vec::new();
+        let reply = s
+            .send(
+                client,
+                m,
+                None,
+                text,
+                &tools::definitions(),
+                |d| match d {
+                    Delta::Tool(t) => seen.push(format!("tool: {t}")),
+                    Delta::Note(t) => seen.push(format!("note: {t}")),
+                    _ => {}
+                },
+                std::future::pending(),
+            )
+            .await;
+        (reply, seen)
+    }
+
+    fn bodies(requests: Vec<Request>) -> Vec<Value> {
+        requests
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tools_run_and_the_model_continues() {
+        let server = tool_server(true, false).await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let mut s = Session::new();
+        let (reply, seen) = send_with_tools(&mut s, &client, &m, "What's the date?").await;
+        let today = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
+        assert_eq!(reply.unwrap(), complete(&format!("Today is {today}.")));
+        assert_eq!(seen, ["tool: checked the date and time"]);
+
+        // The second request carries the call and its result, as in
+        // OpenAI function calling.
+        let sent = bodies(server.received_requests().await.unwrap());
+        assert_eq!(sent.len(), 2);
+        let messages = sent[1]["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_9");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "call_9");
+        assert!(messages[2]["content"].as_str().unwrap().contains(&today));
+
+        // The whole turn is kept, and /retry takes all of it back.
+        assert_eq!(s.history().len(), 4);
+        assert_eq!(s.take_retry().as_deref(), Some("What's the date?"));
+        assert!(s.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn models_without_tool_support_answer_without() {
+        let server = tool_server(false, false).await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let mut s = Session::new();
+        let (reply, seen) = send_with_tools(&mut s, &client, &m, "hi").await;
+        assert_eq!(reply.unwrap(), complete("No tools needed."));
+        assert_eq!(
+            seen,
+            ["note: This model can't use tools here; answering without them."]
+        );
+        // Remembered: the next message doesn't offer tools at all.
+        let (reply, seen) = send_with_tools(&mut s, &client, &m, "again").await;
+        assert_eq!(reply.unwrap(), complete("No tools needed."));
+        assert!(seen.is_empty());
+        let sent = bodies(server.received_requests().await.unwrap());
+        let offered: Vec<bool> = sent.iter().map(|b| b.get("tools").is_some()).collect();
+        assert_eq!(offered, [true, false, false]);
+    }
+
+    #[tokio::test]
+    async fn tool_rounds_are_limited() {
+        let server = tool_server(true, true).await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let mut s = Session::new();
+        let (reply, seen) = send_with_tools(&mut s, &client, &m, "loop forever").await;
+        // The last round offers no tools, so the model has to answer.
+        assert!(matches!(reply.unwrap(), Reply::Complete(_)));
+        assert_eq!(seen.len(), MAX_TOOL_ROUNDS - 1);
+        let sent = bodies(server.received_requests().await.unwrap());
+        assert_eq!(sent.len(), MAX_TOOL_ROUNDS);
+        assert!(sent.last().unwrap().get("tools").is_none());
+    }
+
+    #[test]
+    fn tool_use_is_shown_between_rounds() {
+        use Delta::{Text, Tool};
+        let clear = "\r\x1b[2K";
+        assert_eq!(
+            view(
+                false,
+                &[
+                    Text("Let me check."),
+                    Tool("checked the date and time"),
+                    Text("It's Wednesday.")
+                ]
+            ),
+            format!(
+                "thinking…{clear}Let me check.\n⚙ checked the date and time\n\
+                 thinking…{clear}It's Wednesday.\n"
+            )
+        );
+        assert_eq!(
+            view(false, &[Tool("checked the date and time"), Text("Hi")]),
+            format!("thinking…{clear}⚙ checked the date and time\nthinking…{clear}Hi\n")
+        );
     }
 
     #[tokio::test]
@@ -1704,6 +1979,7 @@ mod tests {
                 &m,
                 None,
                 "hi",
+                &[],
                 |_| got_data.notify_one(),
                 got_data.notified(),
             )
@@ -1732,6 +2008,7 @@ mod tests {
                 &model(&url),
                 None,
                 "hi",
+                &[],
                 |_| {},
                 tokio::time::sleep(Duration::from_millis(100)),
             )
@@ -2775,6 +3052,7 @@ mod tests {
                 &model(&url),
                 None,
                 "q",
+                &[],
                 |d| seen.push(format!("{d:?}")),
                 std::future::pending(),
             )

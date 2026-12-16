@@ -10,6 +10,11 @@ All notable changes to inputoutput. The format follows
 
 - Syntax colours in code blocks for about 220 languages. They use your
   terminal theme's colours, so they suit light and dark themes.
+- Tools: models can look up your local date and time
+  (`get_current_datetime`) when a question needs it, shown as "⚙ checked
+  the date and time". Uses standard OpenAI function calling; models whose
+  server rejects tools answer without them, and `"tools": false` turns
+  them off for a model.
 - A profile tells models about you: name, language for answers, where you
   live, units and anything else (e.g. "we celebrate Christmas on 24
   December"). Offered once at the first start, `/profile` changes it any

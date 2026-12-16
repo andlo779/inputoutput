@@ -16,6 +16,11 @@
 pub enum Delta<'a> {
     Thinking(&'a str),
     Text(&'a str),
+    /// The model used a tool (a short label, e.g. "checked the date and
+    /// time"); another round of the reply follows.
+    Tool(&'a str),
+    /// Something the user should know about this reply.
+    Note(&'a str),
 }
 
 const OPEN: &str = "<think>";
@@ -147,6 +152,7 @@ mod tests {
             let (thinking, text) = match d {
                 Delta::Thinking(t) => (true, t),
                 Delta::Text(t) => (false, t),
+                Delta::Tool(_) | Delta::Note(_) => unreachable!("not from the splitter"),
             };
             match out.last_mut() {
                 Some((k, s)) if *k == thinking => s.push_str(text),

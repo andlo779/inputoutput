@@ -23,12 +23,20 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// A tool's result, answering an assistant's tool call.
+    Tool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// Tools the assistant asked to run (OpenAI function calling).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// For a `tool` message: the call it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     /// What the user typed, when `content` holds more (attached files).
     /// Kept for `/save`; never sent.
     #[serde(skip)]
@@ -44,10 +52,36 @@ impl Message {
         Self {
             role,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
             typed: None,
             model: None,
         }
     }
+}
+
+/// A tool call, as in OpenAI function calling.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    /// Always "function".
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// The arguments as a JSON text.
+    pub arguments: String,
+}
+
+/// A finished reply: its text, and the tools it asks to run (if any).
+#[derive(Debug, Default, PartialEq)]
+pub struct Answer {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
 }
 
 #[derive(Debug, Error)]
@@ -78,6 +112,9 @@ pub enum ClientError {
     InvalidResponse(String),
     #[error("network error: {0}")]
     Network(String),
+    /// The server rejected the request because of its `tools`.
+    #[error("the server doesn't support tools for this model: {0}")]
+    ToolsUnsupported(String),
 }
 
 #[derive(Serialize)]
@@ -87,6 +124,9 @@ struct ChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     stream: bool,
+    /// Tool definitions (OpenAI function calling); left out when empty.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tools: &'a [serde_json::Value],
 }
 
 #[derive(Deserialize)]
@@ -110,6 +150,9 @@ struct ResponseMessage {
     reasoning_content: Option<serde_json::Value>,
     #[serde(default)]
     reasoning: Option<serde_json::Value>,
+    /// Kept loose too: servers differ in the details.
+    #[serde(default)]
+    tool_calls: Option<serde_json::Value>,
 }
 
 impl ResponseMessage {
@@ -151,7 +194,7 @@ fn parse_full_response(text: &str) -> Result<ResponseMessage, ClientError> {
         .into_iter()
         .next()
         .map(|c| c.message)
-        .filter(|m| m.content.is_some() || m.thinking().is_some())
+        .filter(|m| m.content.is_some() || m.thinking().is_some() || m.tool_calls.is_some())
         .ok_or_else(|| ClientError::InvalidResponse("the reply contained no message".into()))
 }
 
@@ -171,12 +214,93 @@ fn parse_stream_event(data: &str) -> Result<Option<ResponseMessage>, ClientError
 }
 
 /// Pass a message's thinking and content through the splitter.
-fn take(splitter: &mut Splitter, message: &ResponseMessage, on_delta: &mut impl FnMut(Delta)) {
+fn take(
+    splitter: &mut Splitter,
+    calls: &mut ToolCalls,
+    message: &ResponseMessage,
+    on_delta: &mut impl FnMut(Delta),
+) {
     if let Some(thinking) = message.thinking() {
         splitter.thinking(thinking, on_delta);
     }
     if let Some(content) = message.content.as_deref() {
         splitter.content(content, on_delta);
+    }
+    if let Some(tool_calls) = &message.tool_calls {
+        calls.add(tool_calls);
+    }
+}
+
+/// Tool calls put together from a reply. In a stream they arrive in
+/// pieces, each with the `index` of its call: the id and name first, the
+/// arguments (a JSON text) bit by bit. Some servers send whole calls, or
+/// leave out ids or indexes; that works too.
+#[derive(Debug, Default)]
+struct ToolCalls {
+    /// (index, id, name, arguments)
+    calls: Vec<(Option<u64>, String, String, String)>,
+}
+
+impl ToolCalls {
+    fn add(&mut self, list: &serde_json::Value) {
+        let Some(list) = list.as_array() else {
+            return;
+        };
+        for item in list {
+            let index = item.get("index").and_then(serde_json::Value::as_u64);
+            let at = match index.and_then(|i| self.calls.iter().position(|c| c.0 == Some(i))) {
+                Some(at) => at,
+                None => {
+                    self.calls
+                        .push((index, String::new(), String::new(), String::new()));
+                    self.calls.len() - 1
+                }
+            };
+            let call = &mut self.calls[at];
+            if let Some(id) = item.get("id").and_then(|v| v.as_str())
+                && call.1.is_empty()
+            {
+                call.1 = id.to_string();
+            }
+            let function = item.get("function");
+            if let Some(name) = function
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                && call.2.is_empty()
+            {
+                call.2 = name.to_string();
+            }
+            match function.and_then(|f| f.get("arguments")) {
+                Some(serde_json::Value::String(piece)) => call.3.push_str(piece),
+                // Not standard, but some servers send an object.
+                Some(args @ serde_json::Value::Object(_)) => call.3 = args.to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<ToolCall> {
+        self.calls
+            .into_iter()
+            .filter(|c| !c.2.is_empty())
+            .enumerate()
+            .map(|(i, (_, id, name, arguments))| ToolCall {
+                id: if id.is_empty() {
+                    format!("call_{i}")
+                } else {
+                    id
+                },
+                kind: "function".into(),
+                function: FunctionCall {
+                    name,
+                    arguments: if arguments.trim().is_empty() {
+                        "{}".into()
+                    } else {
+                        arguments
+                    },
+                },
+            })
+            .collect()
     }
 }
 
@@ -242,7 +366,12 @@ impl Client {
 
     /// Send the conversation with `"stream": true` and call `on_delta` for
     /// each piece as it arrives: the model's thinking (reasoning models)
-    /// and the answer text. Returns the answer, without the thinking.
+    /// and the answer text. Returns the answer, without the thinking, and
+    /// any tool calls the model made.
+    ///
+    /// `tools` are tool definitions (OpenAI function calling); empty means
+    /// none are offered. A server that rejects them gives
+    /// `ClientError::ToolsUnsupported`.
     ///
     /// The model's `system_prompt` (if any) is prepended to `history`. A
     /// server that ignores `stream` and answers with plain JSON is handled
@@ -252,8 +381,9 @@ impl Client {
         model: &ModelConfig,
         api_key: Option<&str>,
         history: &[Message],
+        tools: &[serde_json::Value],
         mut on_delta: impl FnMut(Delta),
-    ) -> Result<String, ClientError> {
+    ) -> Result<Answer, ClientError> {
         let url = endpoint(&model.base_url)?;
         let system = model
             .system_prompt
@@ -265,6 +395,7 @@ impl Client {
             messages: system.iter().chain(history).collect(),
             temperature: model.temperature,
             stream: true,
+            tools,
         };
 
         let mut request = self.http.post(url.clone()).json(&body);
@@ -278,6 +409,7 @@ impl Client {
             .map_err(|e| self.map_send_error(e, &url))?;
         let status = response.status();
         let mut splitter = Splitter::new();
+        let mut calls = ToolCalls::default();
 
         if !status.is_success() || is_json(&response) {
             let text = response
@@ -285,11 +417,21 @@ impl Client {
                 .await
                 .map_err(|e| self.map_send_error(e, &url))?;
             if !status.is_success() {
+                // e.g. Ollama: "… does not support tools"; llama.cpp:
+                // "tools param requires --jinja flag"; vLLM: "\"auto\" tool
+                // choice requires --enable-auto-tool-choice …"
+                if !tools.is_empty() && text.to_lowercase().contains("tool") {
+                    let message = api_message(&text).unwrap_or_else(|| truncate(&text));
+                    return Err(ClientError::ToolsUnsupported(message));
+                }
                 return Err(status_error(status, &text, &url, &model.model));
             }
             let message = parse_full_response(&text)?;
-            take(&mut splitter, &message, &mut on_delta);
-            return Ok(splitter.finish(&mut on_delta));
+            take(&mut splitter, &mut calls, &message, &mut on_delta);
+            return Ok(Answer {
+                text: splitter.finish(&mut on_delta),
+                tool_calls: calls.finish(),
+            });
         }
 
         let mut parser = SseParser::new();
@@ -305,22 +447,27 @@ impl Client {
                 Some(chunk) => (parser.push(&chunk), false),
                 None => (parser.finish().into_iter().collect(), true),
             };
+            let mut done = false;
             for data in events {
                 saw_event = true;
                 if data.trim() == "[DONE]" {
-                    return Ok(splitter.finish(&mut on_delta));
+                    done = true;
+                    break;
                 }
                 if let Some(delta) = parse_stream_event(&data)? {
-                    take(&mut splitter, &delta, &mut on_delta);
+                    take(&mut splitter, &mut calls, &delta, &mut on_delta);
                 }
             }
-            if end {
-                if !saw_event {
-                    return Err(ClientError::InvalidResponse(
-                        "the server sent no reply data".into(),
-                    ));
-                }
-                return Ok(splitter.finish(&mut on_delta));
+            if end && !saw_event {
+                return Err(ClientError::InvalidResponse(
+                    "the server sent no reply data".into(),
+                ));
+            }
+            if done || end {
+                return Ok(Answer {
+                    text: splitter.finish(&mut on_delta),
+                    tool_calls: calls.finish(),
+                });
             }
         }
     }
@@ -472,10 +619,11 @@ mod tests {
         match d {
             Delta::Text(t) => t.to_string(),
             Delta::Thinking(t) => format!("[thinking]{t}"),
+            Delta::Tool(t) | Delta::Note(t) => format!("[note]{t}"),
         }
     }
     use crate::test_support::{DONE_EVENT, delta_event, streaming_server};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -489,6 +637,7 @@ mod tests {
             temperature: None,
             system_prompt: None,
             share_profile: None,
+            tools: None,
         }
     }
 
@@ -525,9 +674,9 @@ mod tests {
     ) -> Result<(Vec<String>, String), ClientError> {
         let mut deltas = Vec::new();
         let full = client
-            .stream(m, key, &user("Hi"), |d| deltas.push(piece(d)))
+            .stream(m, key, &user("Hi"), &[], |d| deltas.push(piece(d)))
             .await?;
-        Ok((deltas, full))
+        Ok((deltas, full.text))
     }
 
     async fn run_against(template: ResponseTemplate) -> Result<(Vec<String>, String), ClientError> {
@@ -576,11 +725,13 @@ mod tests {
         let mut deltas = Vec::new();
         let out = Client::new()
             .unwrap()
-            .stream(&m, Some("sk-test"), &history, |d| deltas.push(piece(d)))
+            .stream(&m, Some("sk-test"), &history, &[], |d| {
+                deltas.push(piece(d))
+            })
             .await
             .unwrap();
         assert_eq!(deltas, ["Fi", "ne."]);
-        assert_eq!(out, "Fine.");
+        assert_eq!(out.text, "Fine.");
     }
 
     #[tokio::test]
@@ -671,6 +822,105 @@ mod tests {
         assert_eq!(out, "Four.", "the thinking is not part of the reply");
     }
 
+    #[test]
+    fn tool_calls_are_put_together_from_pieces() {
+        let mut calls = ToolCalls::default();
+        // OpenAI style: id and name first, the arguments in pieces.
+        calls.add(&json!([{"index": 0, "id": "call_a", "type": "function",
+            "function": {"name": "get_current_datetime", "arguments": ""}}]));
+        calls.add(&json!([{"index": 0, "function": {"arguments": "{\"x\""}}]));
+        calls.add(&json!([{"index": 0, "function": {"arguments": ": 1}"}}]));
+        // A second call; this server leaves out ids and sends an object.
+        calls.add(&json!([{"index": 1, "function": {"name": "other", "arguments": {"y": 2}}}]));
+        // Without an index: a whole new call; without a name: ignored.
+        calls.add(&json!([{"function": {"name": "third"}}, {"index": 7}]));
+        let calls = calls.finish();
+        let summary: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|c| {
+                (
+                    c.id.as_str(),
+                    c.function.name.as_str(),
+                    c.function.arguments.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("call_a", "get_current_datetime", "{\"x\": 1}"),
+                ("call_1", "other", "{\"y\":2}"),
+                ("call_2", "third", "{}"),
+            ]
+        );
+        assert!(calls.iter().all(|c| c.kind == "function"));
+    }
+
+    #[tokio::test]
+    async fn sends_tools_and_returns_tool_calls() {
+        let server = MockServer::start().await;
+        let sse = format!(
+            "{}{}{DONE_EVENT}",
+            event(
+                json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                "function": {"name": "get_current_datetime", "arguments": "{}"}}]})
+            ),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        );
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let tools = [json!({"type": "function", "function": {"name": "get_current_datetime"}})];
+        let answer = Client::new()
+            .unwrap()
+            .stream(&model(&server.uri()), None, &user("date?"), &tools, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(answer.text, "");
+        assert_eq!(answer.tool_calls[0].function.name, "get_current_datetime");
+        let body: Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(body["tools"][0]["function"]["name"], "get_current_datetime");
+
+        // Without tools, the field is left out entirely.
+        Client::new()
+            .unwrap()
+            .stream(&model(&server.uri()), None, &user("hi"), &[], |_| {})
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[1].body).unwrap();
+        assert!(body.get("tools").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn rejected_tools_are_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                json!({"error": {"message": "registry.ollama.ai/library/tiny does not support tools"}}),
+            ))
+            .mount(&server)
+            .await;
+        let tools = [json!({"type": "function"})];
+        let client = Client::new().unwrap();
+        let err = client
+            .stream(&model(&server.uri()), None, &user("hi"), &tools, |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::ToolsUnsupported(ref m) if m.contains("does not support tools")),
+            "{err}"
+        );
+        // The same error without tools offered is a normal API error.
+        let err = client
+            .stream(&model(&server.uri()), None, &user("hi"), &[], |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Api { status: 400, .. }), "{err}");
+    }
+
     #[tokio::test]
     async fn separates_think_tags_in_plain_json() {
         let (deltas, out) = run_against(json_reply("<think>hmm</think>\nYes."))
@@ -699,7 +949,9 @@ mod tests {
             Client::with_timeouts(Duration::from_secs(1), Duration::from_millis(200)).unwrap();
         let mut deltas = Vec::new();
         let err = client
-            .stream(&model(&url), None, &user("Hi"), |d| deltas.push(piece(d)))
+            .stream(&model(&url), None, &user("Hi"), &[], |d| {
+                deltas.push(piece(d))
+            })
             .await
             .unwrap_err();
         assert!(matches!(err, ClientError::Timeout(_)), "{err}");

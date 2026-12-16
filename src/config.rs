@@ -116,9 +116,17 @@ pub struct ModelConfig {
     /// Send the user's profile to this model; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_profile: Option<bool>,
+    /// Offer tools (e.g. the date) to this model; `None` means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
 }
 
 impl ModelConfig {
+    /// Whether tools are offered to this model (default: yes).
+    pub fn uses_tools(&self) -> bool {
+        self.tools.unwrap_or(true)
+    }
+
     /// Whether this model gets the user's profile (default: yes).
     pub fn shares_profile(&self) -> bool {
         self.share_profile.unwrap_or(true)
@@ -612,6 +620,7 @@ fn model_fields(m: &ModelConfig) -> Vec<(&'static str, Option<jsonc_parser::cst:
         ),
         ("system_prompt", s(&m.system_prompt)),
         ("share_profile", m.share_profile.map(CstInputValue::Bool)),
+        ("tools", m.tools.map(CstInputValue::Bool)),
     ]
 }
 
@@ -664,6 +673,7 @@ mod tests {
             temperature: None,
             system_prompt: None,
             share_profile: None,
+            tools: None,
         }
     }
 
@@ -1054,6 +1064,7 @@ mod tests {
             temperature: Some(0.2),
             system_prompt: Some("Answer briefly.".into()),
             share_profile: None,
+            tools: None,
         }
     }
 

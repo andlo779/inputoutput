@@ -24,6 +24,8 @@ Blinking cursor waits,
 - Replies are formatted: headings, **bold**, *italic*, lists, quotes,
   links, and code blocks with syntax colours for about 220 languages.
 - Send files along with a message: `explain @src/main.rs`.
+- Models can use tools: they look up today's date and time when a
+  question needs it.
 - Reasoning models (DeepSeek-R1, Qwen3, Gemma 4, ...) can show their
   thinking dimmed before the answer (`/thinking on`).
 - Multi-line input, Tab completion for commands, model names and file paths.
@@ -150,6 +152,7 @@ is created with permissions `0600`, because it can contain API keys.
 | `api_key_env` | no | Name of an environment variable that holds the key. Used when `api_key` is not set. |
 | `temperature` | no | 0 to 2. Lower is more focused, higher more varied. Left out = server default. |
 | `system_prompt` | no | Instructions sent before the conversation, e.g. the tone or language of the answers. |
+| `tools` | no | `false`: don't offer tools to this model (see [Tools](#tools)). Default: offered. |
 | `share_profile` | no | `false`: this model doesn't get your profile (see [Your profile](#your-profile)). Default: it does. |
 
 These settings sit next to `active_model` instead of in a model entry:
@@ -274,6 +277,33 @@ terminals use Alt+Enter or Ctrl+J.
 Meta key" (Terminal.app: Settings → Profiles → Keyboard; iTerm2: Profiles →
 Keys → Left Option key: Esc+). Ctrl+J always works.
 
+### Tools
+
+Models only know what was in their training data, so they don't know
+today's date. inputoutput gives them tools to look things up, using the
+standard way for these servers (OpenAI function calling, supported by
+Ollama, llama.cpp, vLLM, LM Studio, OpenRouter and OpenAI). When a model
+uses one, you see it:
+
+```
+[local] ❯ How many days until Christmas?
+⚙ checked the date and time
+It's 16 December, so Christmas Eve is in 8 days.
+```
+
+| Tool | What it gives the model |
+|---|---|
+| `get_current_datetime` | Your local date, weekday, time and time zone |
+
+Tools only read information, so they run without asking. A model can use
+tools a few times in a row for one message (at most 5 rounds).
+
+Not every model can use tools. If the server rejects them, inputoutput
+says so once and answers without them for the rest of the session. To
+never offer tools to a model, set `"tools": false` for it. With llama.cpp,
+tools need the server to be started with `--jinja`; with vLLM, with
+`--enable-auto-tool-choice` and a `--tool-call-parser`.
+
 ### Your profile
 
 Models don't know who you are or where you live, so they fall back on
@@ -305,7 +335,8 @@ file:
 }
 ```
 
-The profile doesn't tell a model today's date; that is planned as a tool.
+The profile doesn't tell a model today's date; the date tool does (see
+[Tools](#tools)).
 
 ### Input history
 
