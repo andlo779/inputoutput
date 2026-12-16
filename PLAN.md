@@ -176,6 +176,23 @@ the Homebrew tap once `--version` exists.
       to the tap with the deploy key in the secret `HOMEBREW_TAP_DEPLOY_KEY`.
       Not done: homebrew-core once the project is better known.
 
+### Context (conversation length)
+Every request sends the whole conversation (the APIs are stateless); the
+model only sees what fits its context window, and Ollama silently drops
+the oldest messages beyond its `num_ctx` (small by default).
+
+- [ ] Token display: show how full the context is, e.g.
+      `[local · 3.2k tokens] ❯`, from the server's `usage` numbers (with
+      streaming: `"stream_options": {"include_usage": true}`; servers that
+      send none: an estimate, or nothing). Warn when a conversation gets
+      close to the model's limit, pointing to `/compact` and `/clear`. The
+      limit isn't in the OpenAI API: maybe a per-model `"context_window"`
+      setting, or what a server reports (Ollama's `/api/show`).
+- [ ] `/compact`: have the model summarise the conversation so far and
+      continue with the summary instead of the full history (like agent
+      tools' compaction); maybe offered automatically near the limit.
+      Decide with the user what is kept verbatim (e.g. the last turns).
+
 ### Tools (function calling)
 The user wants to build out tooling: the model asks inputoutput for
 information, inputoutput answers, the model continues. Chosen over putting
