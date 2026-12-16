@@ -8,6 +8,7 @@ mod config;
 mod highlight;
 mod input;
 mod markdown;
+mod save;
 mod sse;
 #[cfg(test)]
 mod test_support;

@@ -14,6 +14,7 @@ use crate::clipboard;
 use crate::config::{self, Config, Edit, ModelConfig};
 use crate::input::{Input, InputSource};
 use crate::markdown;
+use crate::save;
 use crate::think::Delta;
 use crate::wizard::{self, ListModels, Ui};
 
@@ -24,6 +25,11 @@ pub struct Session {
     /// The last message sent, for `/retry`, and whether its turn is still
     /// at the end of the history (it isn't after an error).
     last_sent: Option<(String, bool)>,
+    /// What the user typed for the next message, if it differs from what
+    /// is sent (attached files); kept in the history for `/save`.
+    typed: Option<String>,
+    /// `typed` of the last message sent, for `/retry`.
+    last_typed: Option<String>,
 }
 
 impl Session {
@@ -31,7 +37,7 @@ impl Session {
         Self::default()
     }
 
-    #[cfg(test)]
+    /// The conversation so far.
     pub fn history(&self) -> &[Message] {
         &self.history
     }
@@ -39,12 +45,21 @@ impl Session {
     pub fn clear(&mut self) {
         self.history.clear();
         self.last_sent = None;
+        self.typed = None;
+        self.last_typed = None;
+    }
+
+    /// The next message sent was typed as `typed` (before files were
+    /// added to it).
+    pub fn set_typed(&mut self, typed: &str) {
+        self.typed = Some(typed.to_string());
     }
 
     /// The last message sent, with its turn removed from the history so it
     /// can be sent again. `None` if nothing was sent since the last clear.
     pub fn take_retry(&mut self) -> Option<String> {
         let (text, in_history) = self.last_sent.take()?;
+        self.typed = self.last_typed.take();
         if in_history {
             // The user message and the (complete or partial) reply.
             self.history.truncate(self.history.len().saturating_sub(2));
@@ -71,7 +86,15 @@ impl Session {
         mut on_delta: impl FnMut(Delta),
         cancel: impl Future<Output = ()>,
     ) -> Result<Reply, ClientError> {
-        self.history.push(Message::new(Role::User, text));
+        let typed = self.typed.take();
+        self.history.push(Message {
+            typed: typed.clone(),
+            ..Message::new(Role::User, text)
+        });
+        let answer = |content: String| Message {
+            model: Some(model.name.clone()),
+            ..Message::new(Role::Assistant, content)
+        };
         let mut partial = String::new();
         let result = {
             let stream = client.stream(model, api_key, &self.history, |d| {
@@ -87,8 +110,7 @@ impl Session {
         };
         let (reply, kept) = match result {
             Some(Ok(reply)) => {
-                self.history
-                    .push(Message::new(Role::Assistant, reply.clone()));
+                self.history.push(answer(reply.clone()));
                 (Ok(Reply::Complete(reply)), true)
             }
             Some(Err(e)) => {
@@ -98,8 +120,7 @@ impl Session {
             None => {
                 let kept = !partial.is_empty();
                 if kept {
-                    self.history
-                        .push(Message::new(Role::Assistant, partial.clone()));
+                    self.history.push(answer(partial.clone()));
                 } else {
                     self.history.pop();
                 }
@@ -107,6 +128,7 @@ impl Session {
             }
         };
         self.last_sent = Some((text.to_string(), kept));
+        self.last_typed = typed;
         reply
     }
 }
@@ -249,6 +271,8 @@ pub enum Command {
     Thinking(Option<String>),
     /// Turn Markdown formatting of replies on or off.
     Format(Option<String>),
+    /// Save the conversation; optional file name.
+    Save(Option<String>),
     /// Optional model name given after the command.
     EditModel(Option<String>),
     RemoveModel(Option<String>),
@@ -278,6 +302,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "retry" => Command::Retry,
         "thinking" => Command::Thinking(arg),
         "format" => Command::Format(arg),
+        "save" => Command::Save(arg),
         "edit-model" => Command::EditModel(arg),
         "remove-model" => Command::RemoveModel(arg),
         _ => Command::Unknown(line.to_string()),
@@ -329,6 +354,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/save",
+        description: "save the conversation as Markdown (optional file name)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/thinking",
         description: "show or hide the thinking of reasoning models (on/off)",
         takes_model: false,
@@ -361,6 +391,7 @@ Commands:
   /models               list the models
   /retry                send the last message again (to the current model)
   /copy [code]          copy the last reply (or its last code block)
+  /save [file]          save the conversation as Markdown
   /thinking [on|off]    show or hide the thinking of reasoning models
   /format [on|off]      turn formatting of replies (Markdown) on or off
   /add-model            add a model connection (wizard)
@@ -471,6 +502,7 @@ impl Repl<'_> {
                     self.toggle(&THINKING, what.as_deref(), &mut out)?
                 }
                 Some(Command::Format(what)) => self.toggle(&FORMAT, what.as_deref(), &mut out)?,
+                Some(Command::Save(file)) => self.save(&session, file.as_deref(), &mut out)?,
                 Some(Command::EditModel(name)) => self.wizard(&mut out, Self::edit_model, name)?,
                 Some(Command::RemoveModel(name)) => {
                     self.wizard(&mut out, Self::remove_model, name)?
@@ -488,7 +520,7 @@ impl Repl<'_> {
     fn send_message(
         &mut self,
         session: &mut Session,
-        text: &str,
+        typed: &str,
         out: &mut impl Write,
     ) -> io::Result<()> {
         if self.config.active().is_none() {
@@ -496,7 +528,7 @@ impl Repl<'_> {
         }
         let base = std::env::current_dir().unwrap_or_default();
         let home = dirs::home_dir();
-        let (text, files) = match attach::expand(text, &base, home.as_deref()) {
+        let (text, files) = match attach::expand(typed, &base, home.as_deref()) {
             Ok(expanded) => expanded,
             Err(problem) => {
                 let hint = if self.interactive {
@@ -509,6 +541,10 @@ impl Repl<'_> {
         };
         for file in &files {
             writeln!(out, "Attached {}", file.summary())?;
+        }
+        if !files.is_empty() {
+            // `/save` keeps the message as typed, not the files' contents.
+            session.set_typed(typed);
         }
         self.reply(session, &text, out)
     }
@@ -625,6 +661,71 @@ impl Repl<'_> {
             "Copied {label} to the clipboard ({} characters).\n",
             text.chars().count()
         )
+    }
+
+    /// Write the conversation to a Markdown file: `file` (relative to the
+    /// current folder; a folder gets a generated name), or a generated
+    /// name in the conversations folder. Never overwrites without asking.
+    fn save(
+        &mut self,
+        session: &Session,
+        file: Option<&str>,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let history = session.history();
+        if history.is_empty() {
+            return writeln!(out, "Nothing to save yet.\n");
+        }
+        let home = dirs::home_dir();
+        let now = jiff::ZonedDateTime::now();
+        let name = save::file_name(history, &now);
+        let (path, create_dir) = match file {
+            None => {
+                let Some(home) = home.as_deref() else {
+                    return writeln!(
+                        out,
+                        "error: no home folder found. Give a file name: /save notes.md\n"
+                    );
+                };
+                let xdg = std::env::var("XDG_DATA_HOME").ok();
+                let dir = save::conversations_dir(home, xdg.as_deref());
+                (save::unused_path(&dir, &name), true)
+            }
+            Some(file) => {
+                let base = std::env::current_dir().unwrap_or_default();
+                let path = attach::full_path(file, &base, home.as_deref());
+                if path.is_dir() {
+                    (save::unused_path(&path, &name), false)
+                } else {
+                    (path, false)
+                }
+            }
+        };
+        let shown = save::shown(&path, home.as_deref());
+
+        if path.exists() {
+            let Some(ui) = self.ui.as_mut() else {
+                return writeln!(out, "{shown} already exists. Choose another name.\n");
+            };
+            self.interrupts.capture();
+            let answer = ui.confirm(&format!("{shown} already exists. Replace it?"), false);
+            self.interrupts.release();
+            if answer? != Some(true) {
+                return writeln!(out, "Not saved.\n");
+            }
+        }
+
+        match save::write(&path, &save::markdown(history, &now), create_dir) {
+            Ok(()) => {
+                let turns = history.iter().filter(|m| m.role == Role::User).count();
+                let s = if turns == 1 { "" } else { "s" };
+                writeln!(
+                    out,
+                    "Saved the conversation ({turns} message{s}) to {shown}.\n"
+                )
+            }
+            Err(e) => writeln!(out, "error: could not save to {shown}: {e}\n"),
+        }
     }
 
     /// Show an on/off setting, or switch it and save that.
@@ -1259,6 +1360,14 @@ mod tests {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+    /// An answer as kept in the history: written by the "mock" model.
+    fn from_mock(text: &str) -> Message {
+        Message {
+            model: Some("mock".into()),
+            ..Message::new(Role::Assistant, text)
+        }
+    }
+
     fn model(base_url: &str) -> ModelConfig {
         ModelConfig {
             name: "mock".into(),
@@ -1349,10 +1458,7 @@ mod tests {
         assert_eq!(s.take_retry().as_deref(), Some("same"));
         assert_eq!(
             s.history(),
-            [
-                Message::new(Role::User, "same"),
-                Message::new(Role::Assistant, "reply 1")
-            ]
+            [Message::new(Role::User, "same"), from_mock("reply 1")]
         );
     }
 
@@ -1422,7 +1528,7 @@ mod tests {
 
         assert!(send(&mut s, &client, &m, "fail").await.is_err());
         assert_eq!(s.history().len(), 4);
-        assert_eq!(s.history()[3], Message::new(Role::Assistant, "reply 3"));
+        assert_eq!(s.history()[3], from_mock("reply 3"));
 
         s.clear();
         assert_eq!(
@@ -1457,10 +1563,7 @@ mod tests {
         assert_eq!(reply, Reply::Cancelled("Hel".into()));
         assert_eq!(
             s.history(),
-            [
-                Message::new(Role::User, "hi"),
-                Message::new(Role::Assistant, "Hel")
-            ]
+            [Message::new(Role::User, "hi"), from_mock("Hel")]
         );
         // A retry replaces the stopped reply.
         assert_eq!(s.take_retry().as_deref(), Some("hi"));
@@ -1840,6 +1943,110 @@ mod tests {
   ]
 }
 "#;
+
+    #[test]
+    fn save_writes_the_conversation() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&format!(
+            r#"{{"active_model": "a", "models": [{{"name": "a", "base_url": "{}", "model": "m"}}]}}"#,
+            server.uri()
+        ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("chat.md");
+        let input = format!(
+            "/save\nIs 1001 prime?\n/save {f}\n/save {f}\n/save {d}\n",
+            f = file.display(),
+            d = dir.path().display()
+        );
+        let out = fx.run_plain(&input);
+        assert!(out.contains("Nothing to save yet."), "{out}");
+        assert!(
+            out.contains(&format!(
+                "Saved the conversation (1 message) to {}.",
+                file.display()
+            )),
+            "{out}"
+        );
+        // Never overwritten without a terminal to ask.
+        assert!(
+            out.contains(&format!(
+                "{} already exists. Choose another name.",
+                file.display()
+            )),
+            "{out}"
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.starts_with("# Is 1001 prime?\n\n_Saved from inputoutput on "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("## You\n\nIs 1001 prime?\n\n## a\n\nreply 1\n"),
+            "{text}"
+        );
+        // A folder gets a generated name inside it.
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n != "chat.md")
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].ends_with("-is-1001-prime.md"), "{names:?}");
+    }
+
+    #[test]
+    fn save_asks_before_replacing_a_file() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&format!(
+            r#"{{"active_model": "a", "models": [{{"name": "a", "base_url": "{}", "model": "m"}}]}}"#,
+            server.uri()
+        ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("chat.md");
+        std::fs::write(&file, "old").unwrap();
+        let input = format!("hi\n/save {f}\n/save {f}\n", f = file.display());
+        let out = fx.run(&input, vec![A::No, A::Yes]);
+        assert!(out.contains("Not saved."), "{out}");
+        assert!(out.contains("Saved the conversation"), "{out}");
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("## You\n\nhi\n")
+        );
+    }
+
+    #[test]
+    fn save_keeps_the_message_as_typed() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let dir = tempfile::TempDir::new().unwrap();
+        let attached = dir.path().join("a.txt");
+        std::fs::write(&attached, "secret contents\n").unwrap();
+        let saved = dir.path().join("out.md");
+        let (_tx, interrupts) = Interrupts::manual();
+        let input = format!(
+            "read @{a}\n/retry\n/save {s}\n",
+            a = attached.display(),
+            s = saved.display()
+        );
+        let mut out = Vec::new();
+        repl(&rt, &client, &m, interrupts)
+            .run(PlainInput(input.as_bytes()), &mut out)
+            .unwrap();
+        let text = std::fs::read_to_string(&saved).unwrap();
+        // The file's contents went to the model, but aren't in the save,
+        // also after /retry.
+        assert!(
+            text.contains(&format!("## You\n\nread @{}\n", attached.display())),
+            "{text}"
+        );
+        assert!(!text.contains("secret contents"), "{text}");
+        assert!(text.contains("## mock\n\nreply 1\n"), "{text}");
+    }
 
     #[test]
     fn model_switch_keeps_the_conversation() {
@@ -2332,7 +2539,7 @@ mod tests {
             .unwrap();
         assert_eq!(reply, complete("Yes."));
         assert_eq!(seen, ["Thinking(\"hmm\")", "Text(\"Yes.\")"]);
-        assert_eq!(s.history()[1], Message::new(Role::Assistant, "Yes."));
+        assert_eq!(s.history()[1], from_mock("Yes."));
     }
 
     #[test]

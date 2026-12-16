@@ -29,6 +29,14 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// What the user typed, when `content` holds more (attached files).
+    /// Kept for `/save`; never sent.
+    #[serde(skip)]
+    pub typed: Option<String>,
+    /// The model (its config name) that wrote an assistant message. Kept
+    /// for `/save`; never sent.
+    #[serde(skip)]
+    pub model: Option<String>,
 }
 
 impl Message {
@@ -36,6 +44,8 @@ impl Message {
         Self {
             role,
             content: content.into(),
+            typed: None,
+            model: None,
         }
     }
 }

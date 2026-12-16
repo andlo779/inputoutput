@@ -147,7 +147,9 @@ fn resolve(m: &Mention, base: &Path, home: Option<&Path>) -> Result<(String, Pat
     }
 }
 
-fn full_path(written: &str, base: &Path, home: Option<&Path>) -> PathBuf {
+/// A path as typed: `~` and `~/…` are in `home`, relative paths start at
+/// `base`.
+pub fn full_path(written: &str, base: &Path, home: Option<&Path>) -> PathBuf {
     if let (Some(home), Some(rest)) = (home, written.strip_prefix('~')) {
         if rest.is_empty() {
             return home.to_path_buf();

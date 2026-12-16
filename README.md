@@ -27,8 +27,8 @@ Blinking cursor waits,
 - Reasoning models (DeepSeek-R1, Qwen3, Gemma 4, ...) can show their
   thinking dimmed before the answer (`/thinking on`).
 - Multi-line input, Tab completion for commands, model names and file paths.
-- Runs on Linux and macOS. The conversation lives in memory only and is gone
-  when you quit.
+- Runs on Linux and macOS. The conversation lives in memory only, unless
+  you save it as Markdown with `/save`.
 
 ## Install
 
@@ -230,6 +230,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/models` | List the models; `*` marks the active one. |
 | `/retry` | Send your last message again and replace the answer. Uses the current model, so `/model other` then `/retry` compares models. |
 | `/copy [code]` | Copy the last reply to the clipboard; `/copy code` copies only its last code block. |
+| `/save [file]` | Save the conversation as a Markdown file (see below). |
 | `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
 | `/format [on\|off]` | Turn formatting of replies on or off (saved in the config). |
 | `/add-model` | Add a model (asks for name, URL, key, model ID, ...). The model ID can be picked from the list the server offers. |
@@ -263,6 +264,27 @@ terminals use Alt+Enter or Ctrl+J.
 **Alt on macOS:** in Terminal.app and iTerm2, Alt+Enter needs "Use Option as
 Meta key" (Terminal.app: Settings → Profiles → Keyboard; iTerm2: Profiles →
 Keys → Left Option key: Esc+). Ctrl+J always works.
+
+### Saving conversations
+
+The conversation is kept in memory only, until you save it:
+
+- `/save` writes it to `~/.local/share/inputoutput/conversations/` with a
+  name from the date, time and your first message, e.g.
+  `2026-12-16-1430-is-1001-prime.md`. If `XDG_DATA_HOME` is set, the folder
+  is `$XDG_DATA_HOME/inputoutput/conversations/` (the
+  [XDG standard](https://specifications.freedesktop.org/basedir-spec/latest/)
+  for data an app creates; the config folder is only for settings).
+- `/save notes.md` writes to that file, relative to the folder you started
+  the app in (`~/` works too). Give a folder and the file gets a generated
+  name inside it.
+
+An existing file is never replaced without asking (and with piped input
+not at all). The file is Markdown: the first message as title, when it was
+saved, then each turn under "You" or the model's name. Your messages are
+saved as you typed them: files you attached with `@` were sent to the
+model, but their contents aren't copied into the saved file. The thinking
+of reasoning models isn't saved either.
 
 ### Reasoning models
 
