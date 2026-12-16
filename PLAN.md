@@ -119,11 +119,14 @@ the Homebrew tap once `--version` exists.
       with the URL dimmed, escapes (`src/markdown.rs`). Only in a terminal
       with colours; one-shot, piped and `NO_COLOR` stay raw; `/copy` copies
       the raw text. The thinking stays unformatted (dimmed).
-- [ ] Syntax colours in code blocks (follow-up to formatted replies): e.g.
-      the `syntect` crate, highlighting line by line. Needs a theme that
-      works on light and dark terminals (or mapping to the 16 terminal
-      colours); show the user options first. Also open: tables (aligned
-      columns need the whole table) and a setting to turn formatting off.
+- [x] Syntax colours in code blocks: `syntect` with the `two-face`
+      grammars (bat's set, ~220 languages, pure-Rust regex), line by line
+      while the reply streams (`src/highlight.rs`). Colours are the
+      terminal's 16 (the user's choice), so light and dark themes both work:
+      a theme whose colours stand for terminal colour indexes. Unknown or
+      missing language: cyan as before. Binary grew from 9.5 to 13.3 MB.
+- [ ] Still open from formatted replies: tables (aligned columns need the
+      whole table) and a setting to turn formatting off.
 - [x] Show the "thinking" of reasoning models (DeepSeek-R1, Qwen3, ...):
       hidden by default (the user's choice after trying it); with
       `/thinking on` / `"show_thinking": true` (saved) dimmed with a `│`
