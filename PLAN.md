@@ -181,19 +181,26 @@ The user wants to build out tooling: the model asks inputoutput for
 information, inputoutput answers, the model continues. Chosen over putting
 the date into the system prompt. Order: the foundation, then the tools.
 
-- [ ] Tool calling foundation: send the available `tools` with the request;
-      collect streamed `tool_calls` deltas (arguments arrive in pieces, per
-      index); run the tool; add the assistant message with its `tool_calls`
-      and a `tool` message with each result to the history; send again until
-      the model answers normally (with a limit on rounds). Show a short dim
-      line when a tool runs (e.g. `⚙ current date and time`). Models or
-      servers without tool support: a per-model setting to turn tools off,
-      and/or retry without tools when the server rejects them. Check how
-      `/retry`, `/copy`, Ctrl+C and the thinking display work with tool
-      rounds.
-- [ ] Tool 1, date and time: local date, weekday, time and time zone (IANA
-      name and UTC offset) from the computer, no arguments. Probably the
-      `jiff` crate for time zones.
+- [x] Tool calling foundation, following the standards (the user asked
+      to): OpenAI function calling on the wire (`tools`, streamed
+      `tool_calls` put together by index, `role: "tool"` results with
+      `tool_call_id`; servers that send whole calls, no ids or object
+      arguments work too). Tools are described like MCP tools (name,
+      description, JSON Schema input) in `src/tools.rs`, so MCP can be
+      added later. Agent loop in `Session::send`: up to 5 rounds, the last
+      without tools so the model must answer; the whole turn (tool rounds
+      included) is kept, and `/retry`, errors and Ctrl+C undo all of it.
+      Read-only tools run without asking (agent-harness convention; tools
+      that change things would ask). Shown as a dim "⚙ <label>" line; not
+      in one-shot output, `/copy` or `/save`. Servers that reject tools
+      (400 etc. mentioning "tool"): resent without, a one-time note, and
+      no tools for that model for the session. Per model `"tools": false`.
+- [x] Tool 1, date and time: `get_current_datetime` returns date, weekday,
+      time, IANA time zone and UTC offset (via `jiff`).
+- [ ] MCP client: use tools from Model Context Protocol servers (files,
+      GitHub, databases, …) configured in the config, like agent tools do
+      (Claude Code, Cursor, Zed). Tools that change things must ask the
+      user before running. Decide the details with the user first.
 - [x] ~~Tool 2, location~~, replaced by the profile below: location alone
       only lets a model guess the user's habits.
 - [x] User profile (the user's design; triggered by "days until
