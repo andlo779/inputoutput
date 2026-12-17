@@ -187,6 +187,7 @@ inputoutput                    # start the chat
 inputoutput "What is a monad?" # answer one question and exit (see below)
 inputoutput -m local           # or --model: use another model for this run
 inputoutput -c                 # or --continue: continue the last saved conversation
+inputoutput --resume FILE      # continue this saved conversation
 inputoutput --version          # or -V: print the version
 inputoutput --help             # or -h: options and where the config file is
 ```
@@ -476,6 +477,9 @@ To continue a saved conversation:
   folder; `.md` can be left out).
 - `inputoutput -c` (or `--continue`) starts the chat with the conversation
   you had last.
+- `inputoutput --resume FILE` starts the chat with that file. Terminals
+  that bring programs back after a restart use it (see
+  [Terminal support](#terminal-support)).
 
 The loaded conversation replaces the current one and goes to the model with
 your next message, whichever model is active. Auto-save continues the same
@@ -577,6 +581,25 @@ what the terminal supports:
   Others ignore it, and tmux doesn't pass it on. One-shot mode reports
   too, but only when the answer goes to the screen. `"status_reports":
   false` in the config turns it off.
+- **Coming back after a restart:** in terminals that support the
+  [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume)
+  (OSC 7577), each chat tells the terminal how to bring it back:
+  `inputoutput --resume <its conversation file>`, in the same folder.
+  When the terminal restarts, e.g. after an update, each pane continues
+  its own conversation. This needs auto-save (the conversation must have
+  a file). Quitting with `/exit` or Ctrl+D, and `/clear`, take the
+  record back. The terminal decides what it runs; Rex only resumes
+  programs you trust, with a rule in its config:
+
+  ```lua
+  rex.set("resume.trust.inputoutput", {
+    command = { "inputoutput", "--resume",
+                rex.match.under("~/.local/share/inputoutput/conversations") },
+  })
+  ```
+
+  `rex.match.under` lets Rex resume only files in the conversations
+  folder. Change the path if you set `XDG_DATA_HOME`.
 - **Shift+Enter** and **`/copy`** need terminal features described under
   [Keys](#keys) and [Copying replies](#copying-replies).
 

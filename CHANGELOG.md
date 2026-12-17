@@ -22,6 +22,11 @@ All notable changes to inputoutput. The format follows
   finished or failed (OSC 7501 program status), so terminals that support
   it can show it, e.g. in the tab. `"status_reports": false` in the config
   turns it off.
+- After a terminal restart, each chat can continue its own conversation:
+  the app tells terminals that support the Program Resume Protocol
+  (OSC 7577), such as Rex, to run `inputoutput --resume <file>`. The
+  README shows the trust rule Rex needs.
+- `inputoutput --resume FILE` starts the chat with a saved conversation.
 
 ### Changed
 

@@ -1,7 +1,7 @@
 //! Chat session (in-memory history), Ctrl+C handling and the line-based REPL.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,11 +9,13 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
 use crate::attach;
+use crate::cli::Start;
 use crate::client::{Client, ClientError, Message, Role};
 use crate::clipboard;
 use crate::config::{self, Config, Edit, ModelConfig, Profile};
 use crate::input::{self, Input, InputSource};
 use crate::markdown;
+use crate::resume::{self, Resume};
 use crate::save;
 use crate::status::{self, State};
 use crate::think::Delta;
@@ -856,8 +858,11 @@ pub struct Repl<'a> {
     pub interrupts: Interrupts,
     /// Prompts for the wizard; `None` when not running in a terminal.
     pub ui: Option<Box<dyn Ui>>,
-    /// Start with the newest saved conversation (`--continue`).
-    pub resume: bool,
+    /// The conversation to start with (`--continue`, `--resume FILE`).
+    pub start: Start,
+    /// Tell the terminal how to bring the chat back after a restart
+    /// (OSC 7577), if it supports that.
+    pub resume: Option<Resume>,
     /// Where conversations are saved (`/save`, auto-save, `/load`);
     /// `None` without a home folder.
     pub conversations: Option<PathBuf>,
@@ -871,7 +876,39 @@ impl Repl<'_> {
         let result = self.chat(input, &mut out);
         // The chat is over: nothing for the terminal to show any more.
         let cleared = self.status(State::Clear, "", &mut out);
-        result.and(cleared)
+        result?;
+        cleared?;
+        // The user quit (an error may mean the terminal is gone, when the
+        // record is needed): nothing to bring back.
+        if self.interactive
+            && let Some(report) = self.resume.as_mut().and_then(|r| r.quit(resume::now()))
+        {
+            write!(out, "{report}")?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Tell the terminal how to resume the chat: continue `file` (the
+    /// conversation's), or nothing without one. Only what changed.
+    fn report_resume(&mut self, file: Option<&Path>, out: &mut impl Write) -> io::Result<()> {
+        let Some(resume) = self.resume.as_mut().filter(|_| self.interactive) else {
+            return Ok(());
+        };
+        let cwd = std::env::current_dir().ok();
+        if let Some(report) = resume.update(file, cwd.as_deref(), resume::now()) {
+            write!(out, "{report}")?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    /// The editor had the terminal and may have reported its own resume
+    /// command: report ours again.
+    fn editor_closed(&mut self) {
+        if let Some(resume) = self.resume.as_mut() {
+            resume.forget();
+        }
     }
 
     fn chat(&mut self, mut input: impl InputSource, mut out: impl Write) -> io::Result<()> {
@@ -884,10 +921,14 @@ impl Repl<'_> {
         if self.interactive && self.ui.is_some() && self.config.offer_profile() {
             self.wizard(&mut out, Self::offer_profile, None)?;
         }
-        if self.resume {
-            self.load_latest(&mut session, &mut out)?;
+        match std::mem::take(&mut self.start) {
+            Start::New => {}
+            Start::Latest => self.load_latest(&mut session, &mut out)?,
+            Start::File(file) => self.load_file(&mut session, &file, &mut out)?,
         }
         loop {
+            // E.g. after the first auto-save, /load or /clear.
+            self.report_resume(session.file.as_deref(), &mut out)?;
             input.set_model_names(&names(&self.config));
             // How full the context is, in a terminal (piped output stays
             // as it is).
@@ -913,6 +954,7 @@ impl Repl<'_> {
                         // Starts with the text typed so far.
                         writeln!(out)?;
                         self.edit(None, &mut input, &mut out)?;
+                        self.editor_closed();
                         continue;
                     }
                 };
@@ -941,7 +983,8 @@ impl Repl<'_> {
                 Some(Command::Save(file)) => self.save(&mut session, file.as_deref(), &mut out)?,
                 Some(Command::Edit(text)) => {
                     let text = text.unwrap_or_default();
-                    self.edit(Some(&text), &mut input, &mut out)?
+                    self.edit(Some(&text), &mut input, &mut out)?;
+                    self.editor_closed();
                 }
                 Some(Command::AutoSave(what)) => {
                     self.toggle(&AUTOSAVE, what.as_deref(), &mut out)?
@@ -1565,11 +1608,12 @@ impl Repl<'_> {
         session.load(turns, model);
         // Auto-save continues a file in the conversations folder; one from
         // elsewhere stays as it is (the conversation gets a new file).
+        // Absolute, so the terminal can resume it from anywhere.
         session.file = self
             .conversations
             .as_deref()
             .is_some_and(|dir| in_folder(path, dir))
-            .then(|| path.to_path_buf());
+            .then(|| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
         let history = session.history();
         let turns = history
             .iter()
@@ -3253,7 +3297,8 @@ mod tests {
             color: false,
             interrupts,
             ui: None,
-            resume: false,
+            start: Start::New,
+            resume: None,
             conversations: None,
             env_editor: None,
         }
@@ -3395,6 +3440,29 @@ mod tests {
             self.run_full(input, Some(ui), interactive, Some(dir), resume)
         }
 
+        /// In a terminal that supports resume (OSC 7577), saving to `dir`,
+        /// starting with `start`.
+        fn run_resuming(&self, input: &str, dir: &Path, start: Start) -> String {
+            let (_tx, interrupts) = Interrupts::manual();
+            let mut repl = Repl {
+                rt: &self.rt,
+                client: &self.client,
+                config: config::load(&self.path).unwrap(),
+                config_path: self.path.clone(),
+                interactive: true,
+                color: false,
+                interrupts,
+                ui: Some(Box::new(ScriptedUi::new(Vec::new()))),
+                start,
+                resume: Resume::new(RESUME_TOKEN.into(), 42),
+                conversations: Some(dir.to_path_buf()),
+                env_editor: None,
+            };
+            let mut out = Vec::new();
+            repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
         fn run_full(
             &self,
             input: &str,
@@ -3413,7 +3481,8 @@ mod tests {
                 color: false,
                 interrupts,
                 ui,
-                resume,
+                start: if resume { Start::Latest } else { Start::New },
+                resume: None,
                 conversations: conversations.map(Path::to_path_buf),
                 env_editor: None,
             };
@@ -3462,7 +3531,8 @@ mod tests {
                 color: false,
                 interrupts,
                 ui: Some(Box::new(ScriptedUi::new(answers))),
-                resume: false,
+                start: Start::New,
+                resume: None,
                 conversations: None,
                 env_editor: env_editor.map(str::to_string),
             };
@@ -3635,7 +3705,8 @@ mod tests {
             color: false,
             interrupts,
             ui: Some(Box::new(ScriptedUi::new([A::Yes]))),
-            resume: false,
+            start: Start::New,
+            resume: None,
             conversations: None,
             env_editor: None,
         };
@@ -3849,6 +3920,103 @@ mod tests {
             .unwrap_or_default();
         files.sort();
         files
+    }
+
+    const RESUME_TOKEN: &str = "test-token-0123456789abcdef";
+
+    /// The OSC 7577 reports in `out`, in order: the file to resume, or
+    /// "clear". Each one's hash is checked.
+    fn resume_reports(out: &str) -> Vec<String> {
+        use sha2::{Digest, Sha256};
+        out.split("\x1b]7577;")
+            .skip(1)
+            .map(|rest| {
+                let body = rest.split('\x1b').next().unwrap();
+                let (signed, mac) = body.rsplit_once(":mac=").unwrap();
+                let hash = Sha256::digest(format!("{signed}:{RESUME_TOKEN}"));
+                let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                assert_eq!(mac, hex, "{body}");
+                assert!(signed.starts_with("pid=42:time="), "{body}");
+                if signed.ends_with(":clear=1") {
+                    return "clear".into();
+                }
+                let argv = signed
+                    .split(":argv=")
+                    .nth(1)
+                    .unwrap()
+                    .split(':')
+                    .next()
+                    .unwrap();
+                let args: Vec<String> = argv.split(',').map(decode_base64).collect();
+                assert_eq!(args[..2], ["inputoutput", "--resume"], "{args:?}");
+                Path::new(&args[2])
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into()
+            })
+            .collect()
+    }
+
+    fn decode_base64(text: &str) -> String {
+        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bits: Vec<u8> = text
+            .bytes()
+            .filter(|b| *b != b'=')
+            .map(|b| CHARS.iter().position(|c| *c == b).unwrap() as u8)
+            .collect();
+        let bytes: Vec<u8> = bits
+            .chunks(4)
+            .flat_map(|c| {
+                let n = c
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, v)| n | u32::from(*v) << (18 - 6 * i));
+                (0..c.len() - 1).map(move |i| (n >> (16 - 8 * i)) as u8)
+            })
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn tells_the_terminal_how_to_resume() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&saving_config(&server.uri()));
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path().join("conversations");
+
+        // Nothing to resume before the first save.
+        let out = fx.run_resuming("/models\n", &dir, Start::New);
+        assert_eq!(resume_reports(&out), Vec::<String>::new());
+
+        let out = fx.run_resuming(
+            "Is 1001 prime?\nAnd 1003?\n/clear\nWhat is a monad?\n",
+            &dir,
+            Start::New,
+        );
+        let saved = files(&dir);
+        let name = |end: &str| {
+            saved
+                .iter()
+                .find(|(n, _)| n.ends_with(end))
+                .unwrap()
+                .0
+                .clone()
+        };
+        let (prime, monad) = (name("-is-1001-prime.md"), name("-what-is-a-monad.md"));
+        // Once per file, a clear for /clear, and one when quitting.
+        assert_eq!(
+            resume_reports(&out),
+            [&prime[..], "clear", &monad[..], "clear"]
+        );
+
+        // What the terminal runs after a restart.
+        let out = fx.run_resuming("Go on\n", &dir, Start::File(dir.join(&prime)));
+        assert!(out.contains("Continuing"), "{out}");
+        assert_eq!(resume_reports(&out), [&prime[..], "clear"]);
+        let text = std::fs::read_to_string(dir.join(&prime)).unwrap();
+        assert!(text.contains("## You\n\nGo on\n"), "{text}");
     }
 
     /// The OSC 7501 states reported in `out`, in order.

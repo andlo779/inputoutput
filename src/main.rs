@@ -8,6 +8,7 @@ mod config;
 mod highlight;
 mod input;
 mod markdown;
+mod resume;
 mod save;
 mod sse;
 mod status;
@@ -24,12 +25,12 @@ use std::process::ExitCode;
 use anyhow::Context;
 
 fn main() -> ExitCode {
-    let (question, model, resume) = match cli::parse(std::env::args_os().skip(1)) {
+    let (question, model, start) = match cli::parse(std::env::args_os().skip(1)) {
         Ok(cli::Action::Run {
             question,
             model,
-            resume,
-        }) => (question, model, resume),
+            start,
+        }) => (question, model, start),
         Ok(cli::Action::Version) => {
             println!("{}", cli::version());
             return ExitCode::SUCCESS;
@@ -44,7 +45,7 @@ fn main() -> ExitCode {
         }
         Err(problem) => return usage_error(&problem),
     };
-    match run(question, model, resume) {
+    match run(question, model, start) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -58,8 +59,12 @@ fn usage_error(problem: &str) -> ExitCode {
     ExitCode::from(cli::USAGE_ERROR)
 }
 
-/// `resume`: start the chat with the newest saved conversation.
-fn run(question: Option<String>, model: Option<String>, resume: bool) -> anyhow::Result<ExitCode> {
+/// `start`: the conversation the chat starts with.
+fn run(
+    question: Option<String>,
+    model: Option<String>,
+    start: cli::Start,
+) -> anyhow::Result<ExitCode> {
     let home = config::home_dir()?;
     let mut loaded = config::load_or_create(&home)?;
 
@@ -84,7 +89,7 @@ fn run(question: Option<String>, model: Option<String>, resume: bool) -> anyhow:
 
     match question {
         Some(question) => answer(&loaded, &question),
-        None => chat(&loaded, resume).map(|()| ExitCode::SUCCESS),
+        None => chat(&loaded, start).map(|()| ExitCode::SUCCESS),
     }
 }
 
@@ -158,7 +163,7 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
     }
 }
 
-fn chat(loaded: &config::Loaded, resume: bool) -> anyhow::Result<()> {
+fn chat(loaded: &config::Loaded, start: cli::Start) -> anyhow::Result<()> {
     let config = &loaded.config;
 
     let mut notices = Vec::new();
@@ -215,7 +220,8 @@ fn chat(loaded: &config::Loaded, resume: bool) -> anyhow::Result<()> {
         color,
         interrupts,
         ui: terminal.then(|| Box::new(wizard::TerminalUi::new()) as Box<dyn wizard::Ui>),
-        resume,
+        start,
+        resume: resume::Resume::from_env(),
         conversations: dirs::home_dir().map(|home| {
             let xdg = std::env::var("XDG_DATA_HOME").ok();
             save::conversations_dir(&home, xdg.as_deref())

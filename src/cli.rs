@@ -1,7 +1,20 @@
 //! Command-line arguments. Kept by hand: there are only a few.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Which conversation the chat starts with.
+#[derive(Debug, PartialEq, Eq, Default)]
+pub enum Start {
+    /// A new one.
+    #[default]
+    New,
+    /// The newest saved one (`-c`).
+    Latest,
+    /// This saved one (`--resume FILE`, what the terminal runs to bring
+    /// the chat back).
+    File(PathBuf),
+}
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -11,8 +24,8 @@ pub enum Action {
         question: Option<String>,
         /// Use this model for this run only (`-m NAME`).
         model: Option<String>,
-        /// Start the chat with the newest saved conversation (`-c`).
-        resume: bool,
+        /// The conversation the chat starts with.
+        start: Start,
     },
     Help,
     Version,
@@ -30,7 +43,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String>
     let mut version = false;
     let mut problem = None;
     let mut model = None;
-    let mut resume = false;
+    let mut start = Start::New;
     let mut words: Vec<String> = Vec::new();
     let mut only_words = false;
     let mut args = args.into_iter().peekable();
@@ -50,7 +63,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String>
             "-h" | "--help" => return Ok(Action::Help),
             "-V" | "--version" => version = true,
             "--" => only_words = true,
-            "-c" | "--continue" => resume = true,
+            "-c" | "--continue" => start = Start::Latest,
+            "--resume" => match args.next().and_then(|a| a.into_string().ok()) {
+                Some(file) if !file.is_empty() => start = Start::File(file.into()),
+                _ => {
+                    problem.get_or_insert("option '--resume' needs a file".into());
+                }
+            },
             "-m" | "--model" => {
                 // An option can't be the value: `-m -V` lacks a name.
                 let value = args
@@ -93,13 +112,22 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String>
         }
         Some(joined)
     };
-    if resume && question.is_some() {
-        return Err("--continue starts the chat; it can't be used with a question".into());
+    if question.is_some() {
+        let option = match start {
+            Start::New => None,
+            Start::Latest => Some("--continue"),
+            Start::File(_) => Some("--resume"),
+        };
+        if let Some(option) = option {
+            return Err(format!(
+                "{option} starts the chat; it can't be used with a question"
+            ));
+        }
     }
     Ok(Action::Run {
         question,
         model,
-        resume,
+        start,
     })
 }
 
@@ -128,6 +156,7 @@ printed and the program exits; text piped in is added below the question:
 Options:
   -m, --model <NAME>  Use this model (a name from the config) for this run
   -c, --continue      Continue the last saved conversation (from /save)
+      --resume <FILE> Continue this saved conversation
   -h, --help          Show this help and exit
   -V, --version       Show the version and exit
 
@@ -157,7 +186,7 @@ mod tests {
         Ok(Action::Run {
             question: question.map(str::to_string),
             model: model.map(str::to_string),
-            resume: false,
+            start: Start::New,
         })
     }
 
@@ -167,7 +196,7 @@ mod tests {
             Ok(Action::Run {
                 question: None,
                 model: model.map(str::to_string),
-                resume: true,
+                start: Start::Latest,
             })
         };
         assert_eq!(parse_strs(&["-c"]), resumed(None));
@@ -175,6 +204,26 @@ mod tests {
         assert_eq!(
             parse_strs(&["-c", "and then?"]),
             Err("--continue starts the chat; it can't be used with a question".into())
+        );
+    }
+
+    #[test]
+    fn resume_starts_the_chat_with_a_file() {
+        assert_eq!(
+            parse_strs(&["--resume", "/c/a b.md", "-m", "x"]),
+            Ok(Action::Run {
+                question: None,
+                model: Some("x".into()),
+                start: Start::File("/c/a b.md".into()),
+            })
+        );
+        assert_eq!(
+            parse_strs(&["--resume"]),
+            Err("option '--resume' needs a file".into())
+        );
+        assert_eq!(
+            parse_strs(&["--resume", "a.md", "why?"]),
+            Err("--resume starts the chat; it can't be used with a question".into())
         );
     }
 

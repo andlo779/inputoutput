@@ -19,6 +19,7 @@ reedline = "0.53.0"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 # Syntax colours in code blocks: Sublime grammars, plus the extra languages
 # bat uses. Pure-Rust regex engine (no C library to build).
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }

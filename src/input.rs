@@ -122,6 +122,9 @@ fn installed(program: &str) -> bool {
 fn shell_command(editor: &str) -> Command {
     let mut command = Command::new("sh");
     command.arg("-c").arg(format!("{editor} \"$@\"")).arg("sh");
+    // The chat reports how to resume itself; the editor mustn't replace
+    // that with its own command (OSC 7577).
+    command.env_remove(crate::resume::TOKEN_VAR);
     command
 }
 
