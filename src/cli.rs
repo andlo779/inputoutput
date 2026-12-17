@@ -29,6 +29,19 @@ pub enum Action {
     },
     Help,
     Version,
+    /// Print the completion script for a shell (`--completions SHELL`).
+    Completions(Shell),
+    /// Print the configured model names, one per line, for completion
+    /// scripts (`--model-names`, not in the help).
+    ModelNames,
+}
+
+/// A shell with completions.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 /// Exit code for wrong usage (as most command-line tools use).
@@ -61,6 +74,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String>
         }
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
+            "--model-names" => return Ok(Action::ModelNames),
+            "--completions" => match args.next().as_ref().and_then(|a| a.to_str()) {
+                Some("bash") => return Ok(Action::Completions(Shell::Bash)),
+                Some("zsh") => return Ok(Action::Completions(Shell::Zsh)),
+                Some("fish") => return Ok(Action::Completions(Shell::Fish)),
+                _ => {
+                    problem.get_or_insert(
+                        "option '--completions' needs a shell: bash, zsh or fish".into(),
+                    );
+                }
+            },
             "-V" | "--version" => version = true,
             "--" => only_words = true,
             "-c" | "--continue" => start = Start::Latest,
@@ -159,6 +183,8 @@ Options:
       --resume <FILE> Continue this saved conversation
   -h, --help          Show this help and exit
   -V, --version       Show the version and exit
+      --completions <SHELL>
+                      Print the completion script for bash, zsh or fish
 
 Config file: {config}
 
@@ -225,6 +251,32 @@ mod tests {
             parse_strs(&["--resume", "a.md", "why?"]),
             Err("--resume starts the chat; it can't be used with a question".into())
         );
+    }
+
+    #[test]
+    fn prints_completions_and_model_names() {
+        assert_eq!(
+            parse_strs(&["--completions", "zsh"]),
+            Ok(Action::Completions(Shell::Zsh))
+        );
+        assert_eq!(
+            parse_strs(&["--completions", "fish"]),
+            Ok(Action::Completions(Shell::Fish))
+        );
+        assert_eq!(
+            parse_strs(&["--completions", "bash"]),
+            Ok(Action::Completions(Shell::Bash))
+        );
+        for args in [&["--completions"][..], &["--completions", "tcsh"]] {
+            assert_eq!(
+                parse_strs(args),
+                Err("option '--completions' needs a shell: bash, zsh or fish".into())
+            );
+        }
+        assert_eq!(parse_strs(&["--model-names"]), Ok(Action::ModelNames));
+        // Not in the help: only completion scripts use it.
+        assert!(!help(None).contains("--model-names"));
+        assert!(help(None).contains("--completions <SHELL>"));
     }
 
     #[test]

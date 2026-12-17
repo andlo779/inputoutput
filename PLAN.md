@@ -317,7 +317,17 @@ Suggested order: the rest, as the user likes.
       the current folder. Maybe not needed once MCP exists.
 - [x] ~~`/copy code`~~: already existed (`/copy code` copies the last
       code block).
-- [ ] Shell completions for bash, zsh and fish, installed by Homebrew.
+- [x] Shell completions for bash, zsh and fish, installed by Homebrew,
+      plus the short name `io` (user's idea). `--completions SHELL`
+      prints a hand-written script (`src/completions.rs`; gh/rustup
+      style): options, model names for `-m` via the hidden
+      `--model-names` (reads the config only if it exists, prints nothing
+      on errors), `--resume` files, `@` paths. Both names in every
+      script. Formula: `io` link, `conflicts_with "io"` (Homebrew core's
+      Io language), `generate_completions_from_executable`, plus `io`
+      links for bash and fish (they load by command name). Archives get
+      an `io` link; cargo users `ln -s`. bash and zsh tested in a pty
+      (zsh both via eval and fpath); fish only written, not run.
 
 ---
 

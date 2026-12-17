@@ -64,12 +64,22 @@ $linux_intel
     end
   end
 
+  # The short name io is also the Io language's command.
+  conflicts_with "io", because: "both install an io binary"
+
   def install
     bin.install "inputoutput"
+    bin.install_symlink "inputoutput" => "io"
+    generate_completions_from_executable(bin/"inputoutput", "--completions")
+    # bash and fish load completions by command name: the same for io.
+    bash_completion.install_symlink bash_completion/"inputoutput" => "io"
+    fish_completion.install_symlink fish_completion/"inputoutput.fish" => "io.fish"
   end
 
   test do
     assert_match "inputoutput #{version}", shell_output("#{bin}/inputoutput --version")
+    assert_match "inputoutput #{version}", shell_output("#{bin}/io --version")
+    assert_match "complete -F _inputoutput", shell_output("#{bin}/inputoutput --completions bash")
   end
 end
 EOF

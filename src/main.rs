@@ -4,6 +4,7 @@ mod chat;
 mod cli;
 mod client;
 mod clipboard;
+mod completions;
 mod config;
 mod highlight;
 mod input;
@@ -43,6 +44,14 @@ fn main() -> ExitCode {
             println!("{}", cli::help(path.as_deref()));
             return ExitCode::SUCCESS;
         }
+        Ok(cli::Action::Completions(shell)) => {
+            print!("{}", completions::script(shell));
+            return ExitCode::SUCCESS;
+        }
+        Ok(cli::Action::ModelNames) => {
+            model_names();
+            return ExitCode::SUCCESS;
+        }
         Err(problem) => return usage_error(&problem),
     };
     match run(question, model, start) {
@@ -50,6 +59,21 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// The configured model names, one per line, for completion scripts.
+/// Quiet: no config is created and problems print nothing, so pressing
+/// Tab never writes to the screen or the disk.
+fn model_names() {
+    let Ok(home) = config::home_dir() else {
+        return;
+    };
+    let path = config::config_file(&config::config_dir(&home));
+    if let Ok(config) = config::load(&path) {
+        for model in &config.models {
+            println!("{}", model.name);
         }
     }
 }

@@ -31,6 +31,11 @@ All notable changes to inputoutput. The format follows
   picture (PNG, JPEG, GIF or WebP, up to 20 MB) as an image, in the chat
   and in one-shot mode. It stays in the conversation for follow-up
   questions.
+- `io` is a short name for `inputoutput`. Homebrew and the release
+  archives include it.
+- Shell completions for bash, zsh and fish: options, model names after
+  `-m`, files after `--resume` and paths after `@`. Homebrew installs
+  them; `inputoutput --completions SHELL` prints the script.
 
 ### Changed
 

@@ -41,7 +41,9 @@ Blinking cursor waits,
 brew install andlo779/tap/inputoutput
 ```
 
-Update later with `brew upgrade inputoutput`.
+Update later with `brew upgrade inputoutput`. Homebrew also installs the
+short name `io` and the shell completions (see
+[Short name and completions](#short-name-and-completions)).
 
 ### Download a binary
 
@@ -55,11 +57,12 @@ ready-made binaries:
 | macOS, Apple Silicon | `inputoutput-<version>-aarch64-apple-darwin.tar.gz` |
 | macOS, Intel | `inputoutput-<version>-x86_64-apple-darwin.tar.gz` |
 
-Unpack it and put `inputoutput` somewhere on your `PATH`, for example:
+Unpack it and put `inputoutput` (and `io`, its short name) somewhere on
+your `PATH`, for example:
 
 ```sh
 tar -xzf inputoutput-*.tar.gz
-mkdir -p ~/.local/bin && mv inputoutput-*/inputoutput ~/.local/bin/
+mkdir -p ~/.local/bin && mv inputoutput-*/inputoutput inputoutput-*/io ~/.local/bin/
 ```
 
 Each file has a `.sha256` next to it; `shasum -a 256 -c <file>.sha256`
@@ -96,6 +99,25 @@ cargo install --path .
 ```
 
 This puts the `inputoutput` binary in `~/.cargo/bin`. No OpenSSL is needed.
+For the short name `io`: `ln -s inputoutput ~/.cargo/bin/io`.
+
+### Short name and completions
+
+`io` is a short name for `inputoutput`: `io "What is a monad?"` works
+the same. Homebrew and the downloaded archives include it. The Io
+programming language also has an `io` command, so Homebrew won't install
+both.
+
+Tab completes the options, the model names after `-m`, the file after
+`--resume`, and paths after `@` in a question, for both names. Homebrew
+sets this up for bash, zsh and fish (bash needs the `bash-completion`
+package). Otherwise add one line to your shell's config:
+
+| Shell | File | Line |
+|---|---|---|
+| bash | `~/.bashrc` | `eval "$(inputoutput --completions bash)"` |
+| zsh | `~/.zshrc`, after `compinit` | `eval "$(inputoutput --completions zsh)"` |
+| fish | `~/.config/fish/config.fish` | `inputoutput --completions fish \| source` |
 
 ## First start
 
@@ -190,6 +212,8 @@ inputoutput -m local           # or --model: use another model for this run
 inputoutput -c                 # or --continue: continue the last saved conversation
 inputoutput --resume FILE      # continue this saved conversation
 inputoutput --version          # or -V: print the version
+inputoutput --completions zsh  # print the completion script (bash, zsh, fish)
+io                             # the short name works everywhere too
 inputoutput --help             # or -h: options and where the config file is
 ```
 

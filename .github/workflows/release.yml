@@ -78,6 +78,8 @@ jobs:
             name="inputoutput-$TAG-$target"
             mkdir "$name"
             cp "target/$target/release/inputoutput" README.md LICENSE "$name/"
+            # The short name.
+            ln -s inputoutput "$name/io"
             tar -czf "$name.tar.gz" "$name"
             shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           done
