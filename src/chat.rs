@@ -29,8 +29,11 @@ const MAX_TOOL_ROUNDS: usize = 5;
 /// from about 250 to over 1000 tokens per image).
 const IMAGE_TOKENS: usize = 1000;
 /// After an API error in a conversation with images.
-pub const IMAGES_HINT: &str = "  (This conversation has images: if the model can't see, use one \
+const IMAGES_HINT: &str = "  (This conversation has images: if the model can't see, use one \
 that can, or /clear.)";
+/// After a model rejected the image in the message just sent.
+const IMAGES_REJECTED_HINT: &str = "  (Switch to a model that can see (Ctrl+X) and /retry. This \
+model now gets the conversation without its images.)";
 
 /// Exchanges `/compact` keeps word for word (the user's choice);
 /// `/compact all` keeps none.
@@ -66,6 +69,11 @@ pub struct Session {
     last_images: Vec<String>,
     /// Models (by name) whose server rejected tools in this session.
     no_tools: std::collections::HashSet<String>,
+    /// Models (by name) that rejected images in this session; they get
+    /// the conversation without them, other models still with them.
+    no_images: std::collections::HashSet<String>,
+    /// The last request had images.
+    images_sent: bool,
     /// Numbers about the last complete reply (`/stats`).
     last_stats: Option<Stats>,
     /// How full the context is: tokens of the last request and its reply,
@@ -249,10 +257,15 @@ impl Session {
         self.images = images;
     }
 
-    /// Whether images were sent in this conversation (also by the last
-    /// message, if it failed).
-    pub fn has_images(&self) -> bool {
-        !self.last_images.is_empty() || self.history.iter().any(|m| !m.images.is_empty())
+    /// Whether the last request had images.
+    pub fn images_sent(&self) -> bool {
+        self.images_sent
+    }
+
+    /// Whether `model` gets the conversation without its images (it
+    /// rejected them in this session).
+    pub fn images_rejected(&self, model: &str) -> bool {
+        self.no_images.contains(model)
     }
 
     /// The last message sent, with its turn removed from the history so it
@@ -315,7 +328,14 @@ impl Session {
         let mut stats = Stats::default();
         let mut last_usage = None;
         self.last_stats = None;
+        // A new image: try it, even with a model that rejected images
+        // before (its server may have changed).
+        if !images.is_empty() {
+            self.no_images.remove(&model.name);
+        }
         let outcome = loop {
+            let send_images = !self.no_images.contains(&model.name);
+            self.images_sent = send_images && self.history.iter().any(|m| !m.images.is_empty());
             let offered = if round + 1 < MAX_TOOL_ROUNDS && !self.no_tools.contains(&model.name) {
                 tools
             } else {
@@ -325,17 +345,24 @@ impl Session {
             // For an estimate if the server sends no token counts.
             let mut written = 0;
             let result = {
-                let stream = client.stream(model, api_key, &self.history, offered, |d| {
-                    match d {
-                        Delta::Text(text) => {
-                            partial.push_str(text);
-                            written += text.chars().count();
+                let stream = client.stream_images(
+                    model,
+                    api_key,
+                    &self.history,
+                    offered,
+                    send_images,
+                    |d| {
+                        match d {
+                            Delta::Text(text) => {
+                                partial.push_str(text);
+                                written += text.chars().count();
+                            }
+                            Delta::Thinking(text) => written += text.chars().count(),
+                            _ => {}
                         }
-                        Delta::Thinking(text) => written += text.chars().count(),
-                        _ => {}
-                    }
-                    on_delta(d);
-                });
+                        on_delta(d);
+                    },
+                );
                 tokio::select! {
                     r = stream => Some(r),
                     () = &mut cancel => None,
@@ -347,6 +374,17 @@ impl Session {
                     self.no_tools.insert(model.name.clone());
                     on_delta(Delta::Note(
                         "This model can't use tools here; answering without them.",
+                    ));
+                }
+                Some(Err(e @ ClientError::ImagesUnsupported(_))) => {
+                    self.no_images.insert(model.name.clone());
+                    // The message is about its new image: without it the
+                    // question makes no sense.
+                    if !images.is_empty() {
+                        break Some(Err(e));
+                    }
+                    on_delta(Delta::Note(
+                        "This model can't see images; sending the conversation without them.",
                     ));
                 }
                 Some(Err(e)) => break Some(Err(e)),
@@ -1145,8 +1183,12 @@ impl Repl<'_> {
             Ok(Reply::Cancelled(_)) => writeln!(out, "[reply stopped]\n")?,
             Err(e) => {
                 writeln!(out, "error: {e}")?;
-                if session.has_images() && matches!(e, ClientError::Api { .. }) {
-                    writeln!(out, "{IMAGES_HINT}")?;
+                match e {
+                    ClientError::ImagesUnsupported(_) => writeln!(out, "{IMAGES_REJECTED_HINT}")?,
+                    ClientError::Api { .. } if session.images_sent() => {
+                        writeln!(out, "{IMAGES_HINT}")?;
+                    }
+                    _ => {}
                 }
                 return writeln!(out);
             }
@@ -1311,9 +1353,13 @@ impl Repl<'_> {
         let mut write_err = None;
         self.interrupts.capture();
         let result = self.rt.block_on(async {
-            let stream = self
-                .client
-                .stream(model, api_key.as_deref(), &request, &[], |d| {
+            let stream = self.client.stream_images(
+                model,
+                api_key.as_deref(),
+                &request,
+                &[],
+                !session.images_rejected(&model.name),
+                |d| {
                     // The summary is shown like thinking; the model's own
                     // thinking about it isn't.
                     if let Delta::Text(text) = d
@@ -1321,7 +1367,8 @@ impl Repl<'_> {
                     {
                         write_err = view.delta(Delta::Thinking(text), out).err();
                     }
-                });
+                },
+            );
             tokio::select! {
                 r = stream => Some(r),
                 () = self.interrupts.next() => None,
@@ -3821,6 +3868,91 @@ mod tests {
         fresh.run("", vec![]);
     }
 
+    /// A server where the model "blind" rejects images (like llama.cpp
+    /// without a vision file); everything else answers "ok".
+    struct Blind;
+    impl Respond for Blind {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let images = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"].is_array());
+            if body["model"] == "blind" && images {
+                return ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"error": {"message": "image input is not supported"}}),
+                );
+            }
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"choices": [{"message": {"content": "ok"}}]}))
+        }
+    }
+
+    #[test]
+    fn a_model_that_rejects_images_gets_the_conversation_without_them() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(Blind)
+                .mount(&server)
+                .await;
+            server
+        });
+        let fx = Fixture::new(&format!(
+            r#"{{"active_model": "a", "models": [
+                {{"name": "a", "base_url": "{u}", "model": "vision", "tools": false}},
+                {{"name": "b", "base_url": "{u}", "model": "blind", "tools": false}}
+            ]}}"#,
+            u = server.uri()
+        ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let image = dir.path().join("cat.png");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+        let out = fx.run_plain(&format!(
+            "what is @{i}?\n/model b\nand now?\nmore?\n/model a\nlast\n/model b\nand @{i}?\n",
+            i = image.display()
+        ));
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        let sent: Vec<(String, bool)> = requests
+            .iter()
+            .map(|r| {
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let images = messages.iter().any(|m| m["content"].is_array());
+                (body["model"].as_str().unwrap().to_string(), images)
+            })
+            .collect();
+        let s = |m: &str, images| (m.to_string(), images);
+        assert_eq!(
+            sent,
+            [
+                s("vision", true),
+                // Rejected, then sent again without the image.
+                s("blind", true),
+                s("blind", false),
+                // Remembered: straight away without.
+                s("blind", false),
+                // Another model still gets it.
+                s("vision", true),
+                // A new image is tried, and rejected again.
+                s("blind", true),
+            ]
+        );
+        assert_eq!(
+            out.matches("This model can't see images; sending the conversation without them.")
+                .count(),
+            1,
+            "{out}"
+        );
+        assert!(
+            out.contains("error: this model can't see images: image input is not supported"),
+            "{out}"
+        );
+        assert_eq!(out.matches(IMAGES_REJECTED_HINT).count(), 1, "{out}");
+    }
+
     #[test]
     fn the_profile_reaches_models_that_share_it() {
         let rt = Runtime::new().unwrap();
@@ -4324,13 +4456,13 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_image_gets_a_hint() {
+    fn another_error_with_images_gets_a_hint() {
         let rt = Runtime::new().unwrap();
         let server = rt.block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(400).set_body_json(
-                    serde_json::json!({"error": {"message": "image input is not supported"}}),
+                    serde_json::json!({"error": {"message": "the request is too large"}}),
                 ))
                 .mount(&server)
                 .await;
@@ -4350,7 +4482,7 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         // Only after the message with the image (the failed turn is gone).
         assert_eq!(out.matches(IMAGES_HINT).count(), 1, "{out}");
-        assert!(out.contains("image input is not supported"), "{out}");
+        assert!(out.contains("the request is too large"), "{out}");
     }
 
     #[test]

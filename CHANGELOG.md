@@ -30,7 +30,8 @@ All notable changes to inputoutput. The format follows
 - Send images to models that can see: `what is in @photo.png?` sends the
   picture (PNG, JPEG, GIF or WebP, up to 20 MB) as an image, in the chat
   and in one-shot mode. It stays in the conversation for follow-up
-  questions.
+  questions. A model that can't see gets the conversation without the
+  images for the rest of the session; other models still get them.
 - `io` is a short name for `inputoutput`. Homebrew and the release
   archives include it.
 - Shell completions for bash, zsh and fish: options, model names after

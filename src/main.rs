@@ -189,8 +189,14 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
         Ok(Ok(chat::Reply::Cancelled(_))) => Ok(ExitCode::from(130)),
         Ok(Err(e)) => {
             eprintln!("error: {e}");
-            if has_images && matches!(e, client::ClientError::Api { .. }) {
-                eprintln!("{}", chat::IMAGES_HINT);
+            match e {
+                client::ClientError::ImagesUnsupported(_) => {
+                    eprintln!("Use a model that can see images: -m NAME.");
+                }
+                client::ClientError::Api { .. } if has_images => {
+                    eprintln!("If the model can't see images, use one that can: -m NAME.");
+                }
+                _ => {}
             }
             Ok(ExitCode::FAILURE)
         }

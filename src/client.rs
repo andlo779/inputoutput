@@ -75,8 +75,9 @@ impl Message {
     }
 }
 
-/// A message as it is sent: with images, the content is a list of parts.
-struct Wire<'a>(&'a Message);
+/// A message as it is sent: with images (if they are sent), the content
+/// is a list of parts.
+struct Wire<'a>(&'a Message, bool);
 
 impl Serialize for Wire<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -96,7 +97,7 @@ impl Serialize for Wire<'_> {
             content: Vec<Part<'a>>,
         }
         let m = self.0;
-        if m.images.is_empty() {
+        if m.images.is_empty() || !self.1 {
             return m.serialize(serializer);
         }
         let text = (!m.content.is_empty()).then_some(Part::Text { text: &m.content });
@@ -195,6 +196,10 @@ pub enum ClientError {
     /// The server rejected the request because of its `tools`.
     #[error("the server doesn't support tools for this model: {0}")]
     ToolsUnsupported(String),
+    /// The server rejected the request because of its images (the model
+    /// can't see).
+    #[error("this model can't see images: {0}")]
+    ImagesUnsupported(String),
 }
 
 #[derive(Serialize)]
@@ -312,19 +317,41 @@ fn parse_stream_event(data: &str) -> Result<(Option<ResponseMessage>, Option<Usa
 /// The error for a failed request: tools the server rejects (e.g.
 /// Ollama: "… does not support tools"; llama.cpp: "tools param requires
 /// --jinja flag"; vLLM: "\"auto\" tool choice requires
-/// --enable-auto-tool-choice …"), or the error for the status.
+/// --enable-auto-tool-choice …"), images it rejects (`images`: the
+/// request had some), or the error for the status.
 fn failure(
     status: StatusCode,
     text: &str,
     tools: &[serde_json::Value],
+    images: bool,
     url: &Url,
     model: &str,
 ) -> ClientError {
-    if !tools.is_empty() && text.to_lowercase().contains("tool") {
-        let message = api_message(text).unwrap_or_else(|| truncate(text));
-        return ClientError::ToolsUnsupported(message);
+    let lower = text.to_lowercase();
+    let message = || api_message(text).unwrap_or_else(|| truncate(text));
+    if !tools.is_empty() && lower.contains("tool") {
+        return ClientError::ToolsUnsupported(message());
+    }
+    if images && rejects_images(&lower) {
+        return ClientError::ImagesUnsupported(message());
     }
     status_error(status, text, url, model)
+}
+
+/// Whether an error (in lower case) says the model can't take images,
+/// e.g. llama.cpp: "image input is not supported - hint: … mmproj";
+/// vLLM: "… is not a multimodal model"; OpenAI: "image_url is only
+/// supported by certain models"; Groq: "content must be a string".
+fn rejects_images(error: &str) -> bool {
+    [
+        "image",
+        "vision",
+        "multimodal",
+        "mmproj",
+        "must be a string",
+    ]
+    .iter()
+    .any(|word| error.contains(word))
 }
 
 /// Pass a message's thinking and content through the splitter.
@@ -566,6 +593,20 @@ impl Client {
         parse_model_list(&text)
     }
 
+    /// `stream_images` with the images (tests use it).
+    #[cfg(test)]
+    pub async fn stream(
+        &self,
+        model: &ModelConfig,
+        api_key: Option<&str>,
+        history: &[Message],
+        tools: &[serde_json::Value],
+        on_delta: impl FnMut(Delta),
+    ) -> Result<Answer, ClientError> {
+        self.stream_images(model, api_key, history, tools, true, on_delta)
+            .await
+    }
+
     /// Send the conversation with `"stream": true` and call `on_delta` for
     /// each piece as it arrives: the model's thinking (reasoning models)
     /// and the answer text. Returns the answer, without the thinking, and
@@ -573,20 +614,24 @@ impl Client {
     ///
     /// `tools` are tool definitions (OpenAI function calling); empty means
     /// none are offered. A server that rejects them gives
-    /// `ClientError::ToolsUnsupported`.
+    /// `ClientError::ToolsUnsupported`. The messages' images are sent
+    /// only with `images`; a model that rejects them gives
+    /// `ClientError::ImagesUnsupported`.
     ///
     /// The model's `system_prompt` (if any) is prepended to `history`. A
     /// server that ignores `stream` and answers with plain JSON is handled
     /// too (`on_delta` is then called with the whole reply at once).
-    pub async fn stream(
+    pub async fn stream_images(
         &self,
         model: &ModelConfig,
         api_key: Option<&str>,
         history: &[Message],
         tools: &[serde_json::Value],
+        images: bool,
         mut on_delta: impl FnMut(Delta),
     ) -> Result<Answer, ClientError> {
         let url = endpoint(&model.base_url)?;
+        let images = images && history.iter().any(|m| !m.images.is_empty());
         let system = model
             .system_prompt
             .as_deref()
@@ -601,7 +646,7 @@ impl Client {
         let (status, mut response) = loop {
             let body = ChatRequest {
                 model: &model.model,
-                messages: messages.iter().map(|m| Wire(m)).collect(),
+                messages: messages.iter().map(|m| Wire(m, images)).collect(),
                 temperature: model.temperature,
                 stream: true,
                 tools,
@@ -628,7 +673,7 @@ impl Client {
                 .await
                 .map_err(|e| self.map_send_error(e, &url))?;
             if !text.contains("stream_options") {
-                return Err(failure(status, &text, tools, &url, &model.model));
+                return Err(failure(status, &text, tools, images, &url, &model.model));
             }
             if let Ok(mut urls) = self.no_usage.lock() {
                 urls.insert(model.base_url.clone());
@@ -644,7 +689,7 @@ impl Client {
                 .await
                 .map_err(|e| self.map_send_error(e, &url))?;
             if !status.is_success() {
-                return Err(failure(status, &text, tools, &url, &model.model));
+                return Err(failure(status, &text, tools, images, &url, &model.model));
             }
             let (message, usage) = parse_full_response(&text)?;
             take(&mut splitter, &mut calls, &message, &mut on_delta);
@@ -926,7 +971,7 @@ mod tests {
 
     #[test]
     fn images_make_the_content_a_list_of_parts() {
-        let wire = |m: &Message| serde_json::to_value(Wire(m)).unwrap();
+        let wire = |m: &Message| serde_json::to_value(Wire(m, true)).unwrap();
         let plain = Message::new(Role::User, "Hi");
         assert_eq!(wire(&plain), json!({"role": "user", "content": "Hi"}));
         let with_images = Message {
@@ -951,6 +996,41 @@ mod tests {
             ..Message::new(Role::User, "")
         };
         assert_eq!(wire(&only)["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn knows_when_a_model_rejects_images() {
+        let url = Url::parse("http://x/v1/chat/completions").unwrap();
+        let fail =
+            |text: &str, images| failure(StatusCode::BAD_REQUEST, text, &[], images, &url, "m");
+        for text in [
+            r#"{"error": {"message": "image input is not supported - hint: … --mmproj"}}"#,
+            r#"{"error": {"message": "m is not a multimodal model"}}"#,
+            r#"{"error": {"message": "messages[0].content must be a string"}}"#,
+        ] {
+            assert!(
+                matches!(fail(text, true), ClientError::ImagesUnsupported(_)),
+                "{text}"
+            );
+            // Without images in the request it's another problem.
+            assert!(
+                matches!(fail(text, false), ClientError::Api { .. }),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            fail(r#"{"error": {"message": "context too long"}}"#, true),
+            ClientError::Api { .. }
+        ));
+        // Left out on request: the plain text only.
+        let m = Message {
+            images: vec!["data:image/png;base64,AA==".into()],
+            ..Message::new(Role::User, "Hi")
+        };
+        assert_eq!(
+            serde_json::to_value(Wire(&m, false)).unwrap(),
+            json!({"role": "user", "content": "Hi"})
+        );
     }
 
     #[tokio::test]

@@ -311,8 +311,16 @@ Suggested order: the rest, as the user likes.
       AVIF, BMP, TIFF etc. get a clear error. Kept in the history
       (`Message::images`, data URLs, never in `/save`, so `/load` can't
       bring them back), sent again with `/retry`; ~1000 tokens each in
-      the estimate. An API error with images in the conversation adds a
-      hint (switch model or `/clear`). Works in one-shot mode too.
+      the estimate. Works in one-shot mode too.
+      Models that reject images (user's idea): an error mentioning
+      image/vision/multimodal/mmproj/"must be a string" on a request with
+      images is `ImagesUnsupported`; the model's name goes into
+      `Session::no_images` (session only, like `no_tools`) and its
+      requests leave images out (`Wire(m, images)`, also `/compact`).
+      Older images: resent at once without them, with a note. A new image
+      in the message: error + hint (switch, `/retry`), no resend; a new
+      image always tries again. Other API errors after sending images: a
+      general hint.
 - [ ] Read-only built-in tools: read a file, list a folder, limited to
       the current folder. Maybe not needed once MCP exists.
 - [x] ~~`/copy code`~~: already existed (`/copy code` copies the last

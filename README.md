@@ -264,9 +264,15 @@ Attached old/main.rs (120 lines, 3.4 KB)
   models that can see (vision models such as Gemma 3, Qwen2.5-VL or
   GPT-4o). The app recognises them by their contents, not their name. Like
   files, they stay in the conversation for follow-up questions, so every
-  later message sends them again. A model that can't see answers with an
-  error; switch to one that can, or `/clear`. With llama.cpp the model
-  needs its vision file (`--mmproj`).
+  later message sends them again. With llama.cpp the model needs its
+  vision file (`--mmproj`).
+- If a model can't see, its server rejects the image. A picture in the
+  message you just sent can't be answered without it: switch to a model
+  that can see (Ctrl+X) and `/retry`. For older pictures in the
+  conversation, the app sends it again without them and says so. Either
+  way the app remembers for the session: that model gets the conversation
+  without images, other models still with them. Attaching a new picture
+  tries again.
 
   ```
   [local] ❯ What is in @~/Pictures/receipt.jpg? Sum it up.
