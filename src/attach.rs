@@ -4,12 +4,20 @@
 //! `explain @src/main.rs`, `@~/notes.txt`, `@"my notes.txt"`. The text is
 //! sent as typed, with each file's contents added below it. `a@b.com` is
 //! not a mention (the `@` isn't at the start of a word).
+//!
+//! Images (PNG, JPEG, GIF, WebP, recognised by their first bytes) go
+//! along as images for models that can see (OpenAI `image_url` parts);
+//! the text keeps only the mention.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Largest file that can be attached.
+use crate::clipboard::base64;
+
+/// Largest text file that can be attached.
 pub const MAX_BYTES: u64 = 1_000_000;
+/// Largest image (OpenAI's limit; base64 makes it a third larger).
+pub const MAX_IMAGE_BYTES: u64 = 20_000_000;
 
 /// Most suggestions offered by path completion.
 const MAX_SUGGESTIONS: usize = 200;
@@ -19,33 +27,49 @@ const MAX_SUGGESTIONS: usize = 200;
 pub struct Attached {
     /// The path as written in the message.
     pub path: String,
-    pub lines: usize,
     pub bytes: usize,
+    pub kind: Kind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kind {
+    Text {
+        lines: usize,
+    },
+    /// The format's name, e.g. `PNG`.
+    Image(&'static str),
 }
 
 impl Attached {
-    /// e.g. `src/main.rs (120 lines, 3.4 KB)`
+    /// e.g. `src/main.rs (120 lines, 3.4 KB)`, `cat.png (PNG image, 1.2 MB)`
     pub fn summary(&self) -> String {
-        let lines = if self.lines == 1 { "line" } else { "lines" };
-        format!(
-            "{} ({} {lines}, {})",
-            self.path,
-            self.lines,
-            size(self.bytes as u64)
-        )
+        let what = match self.kind {
+            Kind::Text { lines: 1 } => "1 line".to_string(),
+            Kind::Text { lines } => format!("{lines} lines"),
+            Kind::Image(format) => format!("{format} image"),
+        };
+        format!("{} ({what}, {})", self.path, size(self.bytes as u64))
     }
+}
+
+/// A message with what it mentions.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Expanded {
+    /// The message with the text files' contents added below it.
+    pub text: String,
+    pub files: Vec<Attached>,
+    /// The images, as `data:` URLs.
+    pub images: Vec<String>,
 }
 
 /// The message with the mentioned files added, and the files.
 /// `base` is the folder relative paths start from; `home` replaces `~`.
 /// `Err` explains why a file can't be attached.
-pub fn expand(
-    text: &str,
-    base: &Path,
-    home: Option<&Path>,
-) -> Result<(String, Vec<Attached>), String> {
-    let mut out = text.to_string();
-    let mut files = Vec::new();
+pub fn expand(text: &str, base: &Path, home: Option<&Path>) -> Result<Expanded, String> {
+    let mut out = Expanded {
+        text: text.to_string(),
+        ..Expanded::default()
+    };
     let mut seen: Vec<PathBuf> = Vec::new();
     for mention in mentions(text) {
         let mention = mention?;
@@ -55,20 +79,39 @@ pub fn expand(
             continue;
         }
         seen.push(key);
-        let content = read_text(&written, &path)?;
-        let fence = "`".repeat(longest_backtick_run(&content).max(2) + 1);
-        out.push_str(&format!("\n\nFile: {written}\n{fence}\n{content}"));
-        if !content.is_empty() && !content.ends_with('\n') {
-            out.push('\n');
+        match read(&written, &path)? {
+            Content::Image {
+                format,
+                mime,
+                bytes,
+            } => {
+                out.images
+                    .push(format!("data:{mime};base64,{}", base64(&bytes)));
+                out.files.push(Attached {
+                    path: written,
+                    bytes: bytes.len(),
+                    kind: Kind::Image(format),
+                });
+            }
+            Content::Text(content) => {
+                let fence = "`".repeat(longest_backtick_run(&content).max(2) + 1);
+                out.text
+                    .push_str(&format!("\n\nFile: {written}\n{fence}\n{content}"));
+                if !content.is_empty() && !content.ends_with('\n') {
+                    out.text.push('\n');
+                }
+                out.text.push_str(&fence);
+                out.files.push(Attached {
+                    path: written,
+                    bytes: content.len(),
+                    kind: Kind::Text {
+                        lines: content.lines().count(),
+                    },
+                });
+            }
         }
-        out.push_str(&fence);
-        files.push(Attached {
-            path: written,
-            lines: content.lines().count(),
-            bytes: content.len(),
-        });
     }
-    Ok((out, files))
+    Ok(out)
 }
 
 /// One `@` mention: the path text, and whether it was in quotes.
@@ -161,22 +204,73 @@ pub fn full_path(written: &str, base: &Path, home: Option<&Path>) -> PathBuf {
     base.join(written)
 }
 
-fn read_text(written: &str, path: &Path) -> Result<String, String> {
+/// A file's contents, as it is sent.
+enum Content {
+    Text(String),
+    Image {
+        format: &'static str,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
+}
+
+fn read(written: &str, path: &Path) -> Result<Content, String> {
     let meta = fs::metadata(path).map_err(|e| format!("@{written}: {e}"))?;
     if meta.is_dir() {
         return Err(format!("@{written} is a folder, not a file"));
     }
-    if meta.len() > MAX_BYTES {
-        return Err(format!(
-            "@{written} is too large ({}; the limit is 1 MB)",
+    let too_large = |limit| {
+        format!(
+            "@{written} is too large ({}; the limit is {limit})",
             size(meta.len())
-        ));
+        )
+    };
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err(too_large("1 MB, or 20 MB for an image"));
     }
     let bytes = fs::read(path).map_err(|e| format!("@{written}: {e}"))?;
+    if let Some((format, mime)) = image_format(&bytes) {
+        return Ok(Content::Image {
+            format,
+            mime,
+            bytes,
+        });
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(too_large("1 MB"));
+    }
     match String::from_utf8(bytes) {
-        Ok(text) if !text.contains('\0') => Ok(text),
+        Ok(text) if !text.contains('\0') => Ok(Content::Text(text)),
+        _ if other_image(path) => Err(format!(
+            "@{written}: this image format can't be sent (PNG, JPEG, GIF and WebP can)"
+        )),
         _ => Err(format!("@{written} is not a text file")),
     }
+}
+
+/// The image format (name, media type) of a file starting with `bytes`,
+/// if it is one models accept.
+fn image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("PNG", "image/png"))
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("JPEG", "image/jpeg"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(("GIF", "image/gif"))
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some(("WebP", "image/webp"))
+    } else {
+        None
+    }
+}
+
+/// Named like an image in a format models don't accept (e.g. a photo
+/// from a phone in HEIC).
+fn other_image(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["heic", "heif", "avif", "bmp", "tif", "tiff", "ico", "jxl"]
+            .contains(&e.to_ascii_lowercase().as_str())
+    })
 }
 
 fn longest_backtick_run(text: &str) -> usize {
@@ -291,7 +385,7 @@ mod tests {
     #[test]
     fn adds_files_below_the_text() {
         let dir = setup();
-        let (text, files) =
+        let Expanded { text, files, .. } =
             expand("look at @src/a.rs, and @\"my notes.txt\"", dir.path(), None).unwrap();
         assert_eq!(
             text,
@@ -306,7 +400,7 @@ mod tests {
     #[test]
     fn text_without_mentions_is_unchanged() {
         let dir = setup();
-        let (text, files) = expand("mail me at a@b.com", dir.path(), None).unwrap();
+        let Expanded { text, files, .. } = expand("mail me at a@b.com", dir.path(), None).unwrap();
         assert_eq!(text, "mail me at a@b.com");
         assert!(files.is_empty());
     }
@@ -314,14 +408,15 @@ mod tests {
     #[test]
     fn fence_is_longer_than_backticks_in_the_file() {
         let dir = setup();
-        let (text, _) = expand("@ticks.md", dir.path(), None).unwrap();
+        let Expanded { text, .. } = expand("@ticks.md", dir.path(), None).unwrap();
         assert!(text.ends_with("````\n```\ncode\n```\n````"), "{text}");
     }
 
     #[test]
     fn same_file_twice_is_added_once() {
         let dir = setup();
-        let (text, files) = expand("@src/a.rs @./src/a.rs", dir.path(), None).unwrap();
+        let Expanded { text, files, .. } =
+            expand("@src/a.rs @./src/a.rs", dir.path(), None).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(text.matches("File:").count(), 1);
     }
@@ -330,7 +425,8 @@ mod tests {
     fn tilde_is_the_home_folder() {
         let dir = setup();
         let elsewhere = tempfile::TempDir::new().unwrap();
-        let (_, files) = expand("@~/src/a.rs", elsewhere.path(), Some(dir.path())).unwrap();
+        let Expanded { files, .. } =
+            expand("@~/src/a.rs", elsewhere.path(), Some(dir.path())).unwrap();
         assert_eq!(files[0].path, "~/src/a.rs");
     }
 
@@ -348,6 +444,77 @@ mod tests {
         assert_eq!(
             err("@big.txt"),
             "@big.txt is too large (2.5 MB; the limit is 1 MB)"
+        );
+    }
+
+    #[test]
+    fn images_go_along_as_images() {
+        let dir = setup();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        fs::write(dir.path().join("cat.png"), png).unwrap();
+        // Recognised by the contents, not the name.
+        fs::write(dir.path().join("photo"), b"\xFF\xD8\xFF\xE0rest").unwrap();
+        let Expanded {
+            text,
+            files,
+            images,
+        } = expand(
+            "what is in @cat.png and @photo? see @src/a.rs",
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        // The text keeps the mentions; only text files are added to it.
+        assert!(
+            text.starts_with("what is in @cat.png and @photo? see @src/a.rs\n\nFile: src/a.rs\n")
+        );
+        assert!(!text.contains("cat.png\n"), "{text}");
+        assert_eq!(
+            images,
+            [
+                format!("data:image/png;base64,{}", base64(png)),
+                format!("data:image/jpeg;base64,{}", base64(b"\xFF\xD8\xFF\xE0rest")),
+            ]
+        );
+        assert_eq!(files[0].summary(), "cat.png (PNG image, 16 bytes)");
+        assert_eq!(files[1].summary(), "photo (JPEG image, 8 bytes)");
+        assert_eq!(files[2].kind, Kind::Text { lines: 1 });
+    }
+
+    #[test]
+    fn knows_the_image_formats_models_accept() {
+        assert_eq!(image_format(b"GIF89a.."), Some(("GIF", "image/gif")));
+        assert_eq!(
+            image_format(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some(("WebP", "image/webp"))
+        );
+        assert_eq!(image_format(b"RIFF\0\0\0\0WAVEfmt "), None);
+        assert_eq!(image_format(b"\x89PNG"), None);
+        assert_eq!(image_format(b""), None);
+    }
+
+    #[test]
+    fn explains_images_that_cant_be_sent() {
+        let dir = setup();
+        let err = |text: &str| expand(text, dir.path(), None).unwrap_err();
+        fs::write(dir.path().join("IMG_1.HEIC"), b"\0\0\0\x18ftypheic").unwrap();
+        assert_eq!(
+            err("@IMG_1.HEIC"),
+            "@IMG_1.HEIC: this image format can't be sent (PNG, JPEG, GIF and WebP can)"
+        );
+        // Larger than a text file may be, but fine for an image.
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(2_000_000, 0);
+        fs::write(dir.path().join("big.png"), &big).unwrap();
+        assert_eq!(
+            expand("@big.png", dir.path(), None).unwrap().images.len(),
+            1
+        );
+        let huge = fs::File::create(dir.path().join("huge.png")).unwrap();
+        huge.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        assert_eq!(
+            err("@huge.png"),
+            "@huge.png is too large (20.0 MB; the limit is 1 MB, or 20 MB for an image)"
         );
     }
 

@@ -27,6 +27,10 @@ All notable changes to inputoutput. The format follows
   (OSC 7577), such as Rex, to run `inputoutput --resume <file>`. The
   README shows the trust rule Rex needs.
 - `inputoutput --resume FILE` starts the chat with a saved conversation.
+- Send images to models that can see: `what is in @photo.png?` sends the
+  picture (PNG, JPEG, GIF or WebP, up to 20 MB) as an image, in the chat
+  and in one-shot mode. It stays in the conversation for follow-up
+  questions.
 
 ### Changed
 

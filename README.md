@@ -23,7 +23,8 @@ Blinking cursor waits,
   by hand. Comments in the file are kept when the app saves it.
 - Replies are formatted: headings, **bold**, *italic*, lists, quotes,
   links, and code blocks with syntax colours for about 220 languages.
-- Send files along with a message: `explain @src/main.rs`.
+- Send files along with a message: `explain @src/main.rs`, and images to
+  models that can see: `what is in @photo.png?`.
 - Models can use tools: they look up today's date and time when a
   question needs it.
 - Reasoning models (DeepSeek-R1, Qwen3, Gemma 4, ...) can show their
@@ -235,6 +236,18 @@ Attached old/main.rs (120 lines, 3.4 KB)
   about them. `/retry` sends them again.
 - Text files up to 1 MB. If a file is missing, is a folder or isn't text,
   nothing is sent; press Up to fix the message.
+- Images (PNG, JPEG, GIF and WebP, up to 20 MB) are sent as images, for
+  models that can see (vision models such as Gemma 3, Qwen2.5-VL or
+  GPT-4o). The app recognises them by their contents, not their name. Like
+  files, they stay in the conversation for follow-up questions, so every
+  later message sends them again. A model that can't see answers with an
+  error; switch to one that can, or `/clear`. With llama.cpp the model
+  needs its vision file (`--mmproj`).
+
+  ```
+  [local] ❯ What is in @~/Pictures/receipt.jpg? Sum it up.
+  Attached ~/Pictures/receipt.jpg (JPEG image, 1.8 MB)
+  ```
 - `@` only counts at the start of a word, so `name@example.com` is just text.
 
 ### Commands
@@ -484,8 +497,9 @@ To continue a saved conversation:
 The loaded conversation replaces the current one and goes to the model with
 your next message, whichever model is active. Auto-save continues the same
 file; a file from outside the conversations folder is never changed (the
-continued conversation gets a new file). Files you attached with `@`
-aren't in the saved file, so attach them again if the model needs them.
+continued conversation gets a new file). Files and images you attached
+with `@` aren't in the saved file, so attach them again if the model needs
+them.
 Any Markdown file in the same format can be loaded, so you can also edit a
 saved conversation before you continue it.
 

@@ -111,8 +111,9 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
 
     // Files mentioned with @path go along with the question.
     let base = std::env::current_dir().context("could not read the current folder")?;
-    let (mut text, _) =
-        attach::expand(question, &base, dirs::home_dir().as_deref()).map_err(anyhow::Error::msg)?;
+    let attach::Expanded {
+        mut text, images, ..
+    } = attach::expand(question, &base, dirs::home_dir().as_deref()).map_err(anyhow::Error::msg)?;
     if !io::stdin().is_terminal() {
         let mut piped = String::new();
         io::stdin()
@@ -142,8 +143,17 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
             let _ = out.flush();
         }
     };
+    let has_images = !images.is_empty();
     status(&mut out, status::State::Working, "Writing a reply");
-    let result = chat::answer_once(&rt, &client, model, &text, &mut interrupts, &mut out);
+    let result = chat::answer_once(
+        &rt,
+        &client,
+        model,
+        &text,
+        images,
+        &mut interrupts,
+        &mut out,
+    );
     match &result {
         Ok(Ok(chat::Reply::Complete(_))) => status(&mut out, status::State::Done, "Reply finished"),
         Ok(Ok(chat::Reply::Cancelled(_))) => status(&mut out, status::State::Idle, "Reply stopped"),
@@ -155,6 +165,9 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
         Ok(Ok(chat::Reply::Cancelled(_))) => Ok(ExitCode::from(130)),
         Ok(Err(e)) => {
             eprintln!("error: {e}");
+            if has_images && matches!(e, client::ClientError::Api { .. }) {
+                eprintln!("{}", chat::IMAGES_HINT);
+            }
             Ok(ExitCode::FAILURE)
         }
         // The reader went away (e.g. `| head`): nothing left to do.

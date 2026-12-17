@@ -304,8 +304,15 @@ Suggested order: the rest, as the user likes.
 - [ ] `/system`: change the system prompt for this session only.
 - [ ] Ask several models: send the last question to another model
       (`/ask <model>` or `/compare`) to compare answers.
-- [ ] Images for vision models: `@photo.png` sends the image (OpenAI
-      `image_url` content parts); the terminal shows only the file name.
+- [x] Images for vision models: `@photo.png` sends the image (OpenAI
+      `image_url` content parts; text first, then images); the terminal
+      shows only "Attached … (PNG image, size)". Recognised by the first
+      bytes (PNG, JPEG, GIF, WebP), up to 20 MB (OpenAI's limit); HEIC,
+      AVIF, BMP, TIFF etc. get a clear error. Kept in the history
+      (`Message::images`, data URLs, never in `/save`, so `/load` can't
+      bring them back), sent again with `/retry`; ~1000 tokens each in
+      the estimate. An API error with images in the conversation adds a
+      hint (switch model or `/clear`). Works in one-shot mode too.
 - [ ] Read-only built-in tools: read a file, list a folder, limited to
       the current folder. Maybe not needed once MCP exists.
 - [x] ~~`/copy code`~~: already existed (`/copy code` copies the last

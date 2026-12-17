@@ -53,6 +53,11 @@ pub struct Message {
     /// acknowledgement of it). Kept for `/save`; never sent.
     #[serde(skip)]
     pub summary: bool,
+    /// Images sent with a user message, as `data:` URLs. On the wire the
+    /// content becomes a list of parts (OpenAI vision): the text, then
+    /// the images.
+    #[serde(skip)]
+    pub images: Vec<String>,
 }
 
 impl Message {
@@ -65,7 +70,44 @@ impl Message {
             typed: None,
             model: None,
             summary: false,
+            images: Vec::new(),
         }
+    }
+}
+
+/// A message as it is sent: with images, the content is a list of parts.
+struct Wire<'a>(&'a Message);
+
+impl Serialize for Wire<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Part<'a> {
+            Text { text: &'a str },
+            ImageUrl { image_url: Url<'a> },
+        }
+        #[derive(Serialize)]
+        struct Url<'a> {
+            url: &'a str,
+        }
+        #[derive(Serialize)]
+        struct WithImages<'a> {
+            role: Role,
+            content: Vec<Part<'a>>,
+        }
+        let m = self.0;
+        if m.images.is_empty() {
+            return m.serialize(serializer);
+        }
+        let text = (!m.content.is_empty()).then_some(Part::Text { text: &m.content });
+        let images = m.images.iter().map(|url| Part::ImageUrl {
+            image_url: Url { url },
+        });
+        WithImages {
+            role: m.role,
+            content: text.into_iter().chain(images).collect(),
+        }
+        .serialize(serializer)
     }
 }
 
@@ -158,7 +200,7 @@ pub enum ClientError {
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: Vec<&'a Message>,
+    messages: Vec<Wire<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     stream: bool,
@@ -559,7 +601,7 @@ impl Client {
         let (status, mut response) = loop {
             let body = ChatRequest {
                 model: &model.model,
-                messages: messages.clone(),
+                messages: messages.iter().map(|m| Wire(m)).collect(),
                 temperature: model.temperature,
                 stream: true,
                 tools,
@@ -880,6 +922,35 @@ mod tests {
 
     async fn error_for(template: ResponseTemplate) -> ClientError {
         run_against(template).await.unwrap_err()
+    }
+
+    #[test]
+    fn images_make_the_content_a_list_of_parts() {
+        let wire = |m: &Message| serde_json::to_value(Wire(m)).unwrap();
+        let plain = Message::new(Role::User, "Hi");
+        assert_eq!(wire(&plain), json!({"role": "user", "content": "Hi"}));
+        let with_images = Message {
+            images: vec![
+                "data:image/png;base64,AA==".into(),
+                "data:image/gif;base64,R0".into(),
+            ],
+            typed: Some("never sent".into()),
+            ..Message::new(Role::User, "What is this?")
+        };
+        assert_eq!(
+            wire(&with_images),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "What is this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "image_url", "image_url": {"url": "data:image/gif;base64,R0"}}
+            ]})
+        );
+        // Only an image: no empty text part.
+        let only = Message {
+            images: vec!["data:image/png;base64,AA==".into()],
+            ..Message::new(Role::User, "")
+        };
+        assert_eq!(wire(&only)["content"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]

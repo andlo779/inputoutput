@@ -25,6 +25,12 @@ use crate::wizard::{self, ListModels, Ui};
 /// Most rounds of tool use for one message; the last round offers no
 /// tools, so the model has to answer.
 const MAX_TOOL_ROUNDS: usize = 5;
+/// A rough count for an image, when the server doesn't say (models use
+/// from about 250 to over 1000 tokens per image).
+const IMAGE_TOKENS: usize = 1000;
+/// After an API error in a conversation with images.
+pub const IMAGES_HINT: &str = "  (This conversation has images: if the model can't see, use one \
+that can, or /clear.)";
 
 /// Exchanges `/compact` keeps word for word (the user's choice);
 /// `/compact all` keeps none.
@@ -54,6 +60,10 @@ pub struct Session {
     typed: Option<String>,
     /// `typed` of the last message sent, for `/retry`.
     last_typed: Option<String>,
+    /// Images for the next message (`data:` URLs).
+    images: Vec<String>,
+    /// `images` of the last message sent, for `/retry`.
+    last_images: Vec<String>,
     /// Models (by name) whose server rejected tools in this session.
     no_tools: std::collections::HashSet<String>,
     /// Numbers about the last complete reply (`/stats`).
@@ -159,6 +169,8 @@ impl Session {
         self.last_sent = None;
         self.typed = None;
         self.last_typed = None;
+        self.images.clear();
+        self.last_images.clear();
         self.context = None;
         self.warned = 0;
         self.file = None;
@@ -232,11 +244,23 @@ impl Session {
         self.typed = Some(typed.to_string());
     }
 
+    /// The next message sent has these images (`data:` URLs).
+    pub fn set_images(&mut self, images: Vec<String>) {
+        self.images = images;
+    }
+
+    /// Whether images were sent in this conversation (also by the last
+    /// message, if it failed).
+    pub fn has_images(&self) -> bool {
+        !self.last_images.is_empty() || self.history.iter().any(|m| !m.images.is_empty())
+    }
+
     /// The last message sent, with its turn removed from the history so it
     /// can be sent again. `None` if nothing was sent since the last clear.
     pub fn take_retry(&mut self) -> Option<String> {
         let (text, start) = self.last_sent.take()?;
         self.typed = self.last_typed.take();
+        self.images = std::mem::take(&mut self.last_images);
         if let Some(start) = start {
             // The user message, any tool rounds and the reply.
             self.history.truncate(start);
@@ -275,8 +299,10 @@ impl Session {
     ) -> Result<Reply, ClientError> {
         let start = self.history.len();
         let typed = self.typed.take();
+        let images = std::mem::take(&mut self.images);
         self.history.push(Message {
             typed: typed.clone(),
+            images: images.clone(),
             ..Message::new(Role::User, text)
         });
         let from_model = |role: Role, content: String| Message {
@@ -389,6 +415,7 @@ impl Session {
         };
         self.last_sent = Some((text.to_string(), kept.then_some(start)));
         self.last_typed = typed;
+        self.last_images = images;
         reply
     }
 }
@@ -479,11 +506,13 @@ pub fn answer_once(
     client: &Client,
     model: &ModelConfig,
     text: &str,
+    images: Vec<String>,
     interrupts: &mut Interrupts,
     out: &mut impl Write,
 ) -> io::Result<Result<Reply, ClientError>> {
     let api_key = model.api_key();
     let mut session = Session::new();
+    session.set_images(images);
     let mut write_err = None;
     let mut ends_with_newline = true;
     interrupts.capture();
@@ -1022,7 +1051,11 @@ impl Repl<'_> {
         }
         let base = std::env::current_dir().unwrap_or_default();
         let home = dirs::home_dir();
-        let (text, files) = match attach::expand(typed, &base, home.as_deref()) {
+        let attach::Expanded {
+            text,
+            files,
+            images,
+        } = match attach::expand(typed, &base, home.as_deref()) {
             Ok(expanded) => expanded,
             Err(problem) => {
                 let hint = if self.interactive {
@@ -1040,6 +1073,7 @@ impl Repl<'_> {
             // `/save` keeps the message as typed, not the files' contents.
             session.set_typed(typed);
         }
+        session.set_images(images);
         self.reply(session, &text, out)
     }
 
@@ -1109,7 +1143,13 @@ impl Repl<'_> {
             }
             // What arrived stays in the conversation, so it is saved too.
             Ok(Reply::Cancelled(_)) => writeln!(out, "[reply stopped]\n")?,
-            Err(e) => return writeln!(out, "error: {e}\n"),
+            Err(e) => {
+                writeln!(out, "error: {e}")?;
+                if session.has_images() && matches!(e, ClientError::Api { .. }) {
+                    writeln!(out, "{IMAGES_HINT}")?;
+                }
+                return writeln!(out);
+            }
         }
         self.autosave(session, out)
     }
@@ -2409,7 +2449,7 @@ fn summary_exchange(summary: &str, model: &str) -> [Message; 2] {
 
 /// A rough token count for messages: about 4 characters per token.
 fn estimate_tokens(messages: &[Message]) -> usize {
-    messages
+    let text = messages
         .iter()
         .map(|m| {
             m.content.chars().count()
@@ -2419,7 +2459,9 @@ fn estimate_tokens(messages: &[Message]) -> usize {
                     .sum::<usize>()
         })
         .sum::<usize>()
-        .div_ceil(4)
+        .div_ceil(4);
+    let images: usize = messages.iter().map(|m| m.images.len()).sum();
+    text + images * IMAGE_TOKENS
 }
 
 /// `950`, `6.1k`, `12k`.
@@ -4236,6 +4278,82 @@ mod tests {
     }
 
     #[test]
+    fn images_stay_in_the_conversation() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let dir = tempfile::TempDir::new().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n-pixels-";
+        let image = dir.path().join("cat.png");
+        std::fs::write(&image, png).unwrap();
+        let (_tx, interrupts) = Interrupts::manual();
+        let input = format!(
+            "what is in @{}?\n/retry\nand its colour?\n",
+            image.display()
+        );
+        let mut out = Vec::new();
+        repl(&rt, &client, &m, interrupts)
+            .run(PlainInput(input.as_bytes()), &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(&format!(
+                "Attached {} (PNG image, 16 bytes)",
+                image.display()
+            )),
+            "{out}"
+        );
+        let url = format!("data:image/png;base64,{}", clipboard::base64(png));
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        assert_eq!(requests.len(), 3);
+        // The first, the retried and the follow-up question all have it.
+        for request in &requests {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(
+                body["messages"][0]["content"],
+                serde_json::json!([
+                    {"type": "text", "text": format!("what is in @{}?", image.display())},
+                    {"type": "image_url", "image_url": {"url": url}}
+                ]),
+                "{body}"
+            );
+        }
+        let last: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(last["messages"][2]["content"], "and its colour?");
+    }
+
+    #[test]
+    fn a_rejected_image_gets_a_hint() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"error": {"message": "image input is not supported"}}),
+                ))
+                .mount(&server)
+                .await;
+            server
+        });
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let dir = tempfile::TempDir::new().unwrap();
+        let image = dir.path().join("cat.gif");
+        std::fs::write(&image, b"GIF89a").unwrap();
+        let (_tx, interrupts) = Interrupts::manual();
+        let input = format!("@{}\nhello\n", image.display());
+        let mut out = Vec::new();
+        repl(&rt, &client, &m, interrupts)
+            .run(PlainInput(input.as_bytes()), &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        // Only after the message with the image (the failed turn is gone).
+        assert_eq!(out.matches(IMAGES_HINT).count(), 1, "{out}");
+        assert!(out.contains("image input is not supported"), "{out}");
+    }
+
+    #[test]
     fn save_keeps_the_message_as_typed() {
         let rt = Runtime::new().unwrap();
         let server = rt.block_on(echo_server());
@@ -4802,14 +4920,31 @@ mod tests {
         let (_tx, mut interrupts) = Interrupts::manual();
 
         let mut out = Vec::new();
-        let reply = answer_once(&rt, &client, &m, "hi", &mut interrupts, &mut out).unwrap();
+        let reply = answer_once(
+            &rt,
+            &client,
+            &m,
+            "hi",
+            Vec::new(),
+            &mut interrupts,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(reply.unwrap(), complete("reply 1"));
         assert_eq!(String::from_utf8(out).unwrap(), "reply 1\n");
 
         let mut out = Vec::new();
-        let err = answer_once(&rt, &client, &m, "fail", &mut interrupts, &mut out)
-            .unwrap()
-            .unwrap_err();
+        let err = answer_once(
+            &rt,
+            &client,
+            &m,
+            "fail",
+            Vec::new(),
+            &mut interrupts,
+            &mut out,
+        )
+        .unwrap()
+        .unwrap_err();
         assert!(err.to_string().contains("boom"), "{err}");
         assert!(out.is_empty());
     }
@@ -4828,9 +4963,17 @@ mod tests {
             tx.send_modify(|n| *n += 1);
         });
         let mut out = Vec::new();
-        let reply = answer_once(&rt, &client, &model(&url), "hi", &mut interrupts, &mut out)
-            .unwrap()
-            .unwrap();
+        let reply = answer_once(
+            &rt,
+            &client,
+            &model(&url),
+            "hi",
+            Vec::new(),
+            &mut interrupts,
+            &mut out,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(reply, Reply::Cancelled("partial".into()));
         assert_eq!(String::from_utf8(out).unwrap(), "partial\n");
     }
