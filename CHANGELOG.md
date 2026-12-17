@@ -18,6 +18,10 @@ All notable changes to inputoutput. The format follows
 - `/load` continues a saved conversation: choose one of your saved
   conversations, the last changed first, or give a file. `inputoutput -c`
   (or `--continue`) starts the chat with the conversation you had last.
+- The app tells the terminal whether a reply is being written, has
+  finished or failed (OSC 7501 program status), so terminals that support
+  it can show it, e.g. in the tab. `"status_reports": false` in the config
+  turns it off.
 
 ### Changed
 

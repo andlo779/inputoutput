@@ -10,6 +10,7 @@ mod input;
 mod markdown;
 mod save;
 mod sse;
+mod status;
 #[cfg(test)]
 mod test_support;
 mod think;
@@ -17,7 +18,7 @@ mod tools;
 mod wizard;
 mod xdg;
 
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::Context;
@@ -122,7 +123,29 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
     // Ctrl+C before the answer starts quits; during it, it stops the answer.
     let mut interrupts = chat::Interrupts::install(&rt, true);
     let mut out = io::stdout().lock();
-    match chat::answer_once(&rt, &client, model, &text, &mut interrupts, &mut out) {
+    // Tell the terminal how it went (OSC 7501), unless the answer goes
+    // into a pipe or file.
+    let report = io::stdout().is_terminal() && loaded.config.status_reports();
+    let status = |out: &mut io::StdoutLock, state, msg: &str| {
+        if report {
+            // Only a hint for the terminal: the answer matters more.
+            let _ = write!(
+                out,
+                "{}",
+                status::report(state, Some(&model.name), Some(msg))
+            );
+            let _ = out.flush();
+        }
+    };
+    status(&mut out, status::State::Working, "Writing a reply");
+    let result = chat::answer_once(&rt, &client, model, &text, &mut interrupts, &mut out);
+    match &result {
+        Ok(Ok(chat::Reply::Complete(_))) => status(&mut out, status::State::Done, "Reply finished"),
+        Ok(Ok(chat::Reply::Cancelled(_))) => status(&mut out, status::State::Idle, "Reply stopped"),
+        Ok(Err(e)) => status(&mut out, status::State::Error, &e.to_string()),
+        Err(_) => {}
+    }
+    match result {
         Ok(Ok(chat::Reply::Complete(_))) => Ok(ExitCode::SUCCESS),
         Ok(Ok(chat::Reply::Cancelled(_))) => Ok(ExitCode::from(130)),
         Ok(Err(e)) => {

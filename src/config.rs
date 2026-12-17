@@ -93,6 +93,10 @@ pub struct Config {
     /// Save conversations automatically; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_save: Option<bool>,
+    /// Tell the terminal whether a reply is being written, finished or
+    /// failed (OSC 7501); `None` means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reports: Option<bool>,
     /// Keep the input history across sessions; `None` means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_input_history: Option<bool>,
@@ -268,6 +272,11 @@ impl Config {
     /// Whether to save conversations automatically (default: yes).
     pub fn auto_save(&self) -> bool {
         self.auto_save.unwrap_or(true)
+    }
+
+    /// Whether to report the chat's status to the terminal (default: yes).
+    pub fn status_reports(&self) -> bool {
+        self.status_reports.unwrap_or(true)
     }
 
     /// Whether to keep the input history across sessions (default: yes).

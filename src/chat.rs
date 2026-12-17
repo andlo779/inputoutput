@@ -15,6 +15,7 @@ use crate::config::{self, Config, Edit, ModelConfig, Profile};
 use crate::input::{self, Input, InputSource};
 use crate::markdown;
 use crate::save;
+use crate::status::{self, State};
 use crate::think::Delta;
 use crate::tools;
 use crate::wizard::{self, ListModels, Ui};
@@ -866,7 +867,14 @@ pub struct Repl<'a> {
 
 impl Repl<'_> {
     /// Read inputs until end of input, Ctrl+D or `/exit`.
-    pub fn run(&mut self, mut input: impl InputSource, mut out: impl Write) -> io::Result<()> {
+    pub fn run(&mut self, input: impl InputSource, mut out: impl Write) -> io::Result<()> {
+        let result = self.chat(input, &mut out);
+        // The chat is over: nothing for the terminal to show any more.
+        let cleared = self.status(State::Clear, "", &mut out);
+        result.and(cleared)
+    }
+
+    fn chat(&mut self, mut input: impl InputSource, mut out: impl Write) -> io::Result<()> {
         let mut session = Session::new();
         if self.config.active().is_none() && !self.config.models.is_empty() {
             self.choose_at_startup(&mut out)?;
@@ -1014,6 +1022,7 @@ impl Repl<'_> {
             self.color,
             screen,
         );
+        self.status(State::Working, "Writing a reply", out)?;
         view.start(out)?;
         let mut write_err = None;
         self.interrupts.capture();
@@ -1036,6 +1045,11 @@ impl Repl<'_> {
             return Err(e);
         }
         view.end(out)?;
+        match &result {
+            Ok(Reply::Complete(_)) => self.status(State::Done, "Reply finished", out)?,
+            Ok(Reply::Cancelled(_)) => self.status(State::Idle, "Reply stopped", out)?,
+            Err(e) => self.status(State::Error, &e.to_string(), out)?,
+        }
         match result {
             Ok(Reply::Complete(_)) => {
                 if self.config.show_stats()
@@ -1055,6 +1069,17 @@ impl Repl<'_> {
             Err(e) => return writeln!(out, "error: {e}\n"),
         }
         self.autosave(session, out)
+    }
+
+    /// Tell the terminal what the chat is doing (OSC 7501), in a terminal
+    /// unless `status_reports` is off. The title is the active model.
+    fn status(&self, state: State, msg: &str, out: &mut impl Write) -> io::Result<()> {
+        if !self.interactive || !self.config.status_reports() {
+            return Ok(());
+        }
+        let model = self.config.active().map(|m| m.name.as_str());
+        write!(out, "{}", status::report(state, model, Some(msg)))?;
+        out.flush()
     }
 
     /// Auto-save: write the conversation to its file in the conversations
@@ -1198,6 +1223,7 @@ impl Repl<'_> {
         let show = self.config.show_thinking();
         let mut view = ReplyView::new(self.interactive, show, self.color, None);
         view.thinking_label = "Summary";
+        self.status(State::Working, "Summarising the conversation", out)?;
         view.start(out)?;
         let mut write_err = None;
         self.interrupts.capture();
@@ -1225,9 +1251,18 @@ impl Repl<'_> {
         view.end(out)?;
 
         let summary = match result {
-            None => return writeln!(out, "[compacting stopped, nothing changed]\n"),
-            Some(Err(e)) => return writeln!(out, "error: {e}\nNothing was changed.\n"),
-            Some(Ok(answer)) => answer.text.trim().to_string(),
+            None => {
+                self.status(State::Idle, "Compacting stopped", out)?;
+                return writeln!(out, "[compacting stopped, nothing changed]\n");
+            }
+            Some(Err(e)) => {
+                self.status(State::Error, &e.to_string(), out)?;
+                return writeln!(out, "error: {e}\nNothing was changed.\n");
+            }
+            Some(Ok(answer)) => {
+                self.status(State::Done, "Compacting finished", out)?;
+                answer.text.trim().to_string()
+            }
         };
         if summary.is_empty() {
             return writeln!(out, "The model gave no summary; nothing changed.\n");
@@ -3814,6 +3849,39 @@ mod tests {
             .unwrap_or_default();
         files.sort();
         files
+    }
+
+    /// The OSC 7501 states reported in `out`, in order.
+    fn states(out: &str) -> Vec<&str> {
+        out.split("\x1b]7501;state=")
+            .skip(1)
+            .map(|s| s.split([':', '\x1b']).next().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn status_is_reported_to_the_terminal() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&saving_config(&server.uri()));
+        let out = fx.run_interactive("Hi\nfail\n/models\n", vec![]);
+        assert_eq!(
+            states(&out),
+            ["working", "done", "working", "error", "clear"]
+        );
+        // The model is the title; the error is the message.
+        let done = status::report(State::Done, Some("a"), Some("Reply finished"));
+        assert!(out.contains(&done), "{out:?}");
+        assert!(out.contains(":msg="), "{out:?}");
+
+        // Not into pipes, and not when turned off.
+        assert_eq!(states(&fx.run_plain("Hi\n")), Vec::<&str>::new());
+        let off = saving_config(&server.uri()).replacen('{', r#"{"status_reports": false, "#, 1);
+        let fx = Fixture::new(&off);
+        assert_eq!(
+            states(&fx.run_interactive("Hi\n", vec![])),
+            Vec::<&str>::new()
+        );
     }
 
     #[test]

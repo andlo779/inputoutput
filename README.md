@@ -165,6 +165,7 @@ These settings sit next to `active_model` instead of in a model entry:
 | `show_stats` | `false` | Show tokens and speed after each answer. `/stats on` / `off` changes it. |
 | `editor` | none | The editor for `/edit` and Ctrl+O if `$VISUAL` and `$EDITOR` aren't set; asked the first time. |
 | `auto_save` | `true` | Save each conversation automatically. `/autosave on` / `off` changes it. |
+| `status_reports` | `true` | Tell the terminal when a reply is being written, finished or failed (see [Terminal support](#terminal-support)). |
 | `save_input_history` | `true` | Keep your inputs across sessions. `/history on` / `off` changes it. |
 | `profile` | none | What models are told about you; set up with `/profile` (see below). |
 | `ask_for_profile` | `true` | `false` after you chose "don't ask again" for the profile question at startup. |
@@ -569,6 +570,13 @@ what the terminal supports:
   resizing the window while a reply streams in can do the same; both may
   leave a stray line on screen. `/format off` shows replies exactly as they
   arrive.
+- **Status in the tab:** the app tells the terminal whether a reply is
+  being written, has finished or failed ([OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)),
+  with the model's name. Terminals that support it can show this, e.g. in
+  the tab or session list, so you see which chat has an answer waiting.
+  Others ignore it, and tmux doesn't pass it on. One-shot mode reports
+  too, but only when the answer goes to the screen. `"status_reports":
+  false` in the config turns it off.
 - **Shift+Enter** and **`/copy`** need terminal features described under
   [Keys](#keys) and [Copying replies](#copying-replies).
 
