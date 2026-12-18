@@ -301,7 +301,22 @@ Suggested order: the rest, as the user likes.
       `message-<pid>.md`, 0600, removed on exit. The result waits in the
       input line (Enter sends, Ctrl+C discards); an editor error changes
       nothing.
-- [ ] `/system`: change the system prompt for this session only.
+- [x] `/instructions` (user's name choice over `/system`: says what it
+      does): change the instructions (system prompt) for this session
+      only. No argument: the editor (like `/edit`, but via
+      `InputSource::edit_text`, so the input line stays), pre-filled with
+      the ones in use; `/instructions <text>` sets them (piped too); `show`;
+      `reset`. Kept in `Session::instructions` (not reset by `/clear`, not
+      saved), replacing every model's `system_prompt` (also after `/model`;
+      `Some("")` = none); the profile is still appended (`chat::request_model`,
+      used for replies and `/compact`). Wizards say "Instructions" now; the
+      config key stays `system_prompt`.
+- [ ] Shorter `/help` (user, 2026-12-18: it's getting full, 42 lines
+      with `/instructions`): `/help` as a grouped overview (Chat,
+      Conversations, Models, Settings), one line per command, no
+      sub-options, about 25 lines; `/help <command>` (e.g. `/help
+      instructions`) for all forms, examples and what is saved; `/help
+      keys` for the keyboard shortcuts. Tab completion texts stay.
 - [ ] Ask several models: send the last question to another model
       (`/ask <model>` or `/compare`) to compare answers.
 - [x] Images for vision models: `@photo.png` sends the image (OpenAI

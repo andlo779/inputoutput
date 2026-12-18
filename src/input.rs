@@ -77,6 +77,13 @@ pub trait InputSource {
     fn edit(&mut self, _initial: Option<&str>, _editor: &str) -> io::Result<String> {
         Err(io::Error::other(crate::chat::NeedsTerminal))
     }
+
+    /// Let the user edit `initial` in `editor` and return the result,
+    /// without touching the input line (e.g. for `/instructions`). Only in
+    /// a terminal.
+    fn edit_text(&mut self, _initial: &str, _editor: &str) -> io::Result<String> {
+        Err(io::Error::other(crate::chat::NeedsTerminal))
+    }
 }
 
 /// Editors offered when the user's editor isn't known.
@@ -275,6 +282,15 @@ impl InputSource for EditorInput {
         self.editor
             .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(text.clone())]);
         Ok(text)
+    }
+
+    fn edit_text(&mut self, initial: &str, editor: &str) -> io::Result<String> {
+        let Some(file) = &self.message_file else {
+            return Err(io::Error::other(
+                "no folder for the message file (no home folder found)",
+            ));
+        };
+        edit_file(file, initial, editor)
     }
 
     fn set_model_names(&mut self, names: &[String]) {

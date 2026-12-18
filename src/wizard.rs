@@ -125,7 +125,7 @@ pub fn ask_model_sharing(
     };
     m.temperature = parse_temperature(&temp).expect("validated");
 
-    // System prompt
+    // Instructions (`system_prompt`)
     if !ask_system_prompt(ui, &mut m)? {
         return Ok(None);
     }
@@ -407,13 +407,13 @@ fn ask_api_key(ui: &mut dyn Ui, m: &mut ModelConfig, editing: bool) -> io::Resul
 fn ask_system_prompt(ui: &mut dyn Ui, m: &mut ModelConfig) -> io::Result<bool> {
     let current = m.system_prompt.clone().unwrap_or_default();
     if current.contains('\n') {
-        // A multi-line prompt can't be edited in a one-line field.
+        // Multi-line instructions can't be edited in a one-line field.
         let items = [
-            "Keep the current multi-line system prompt".to_string(),
+            "Keep the current multi-line instructions".to_string(),
             "Replace it".to_string(),
             "Remove it".to_string(),
         ];
-        match ui.select("System prompt", &items, 0)? {
+        match ui.select("Instructions", &items, 0)? {
             None => return Ok(false),
             Some(0) => return Ok(true),
             Some(2) => {
@@ -424,7 +424,7 @@ fn ask_system_prompt(ui: &mut dyn Ui, m: &mut ModelConfig) -> io::Result<bool> {
         }
     }
     let initial = if current.contains('\n') { "" } else { &current };
-    let Some(prompt) = ui.text("System prompt (empty = none)", initial)? else {
+    let Some(prompt) = ui.text("Instructions for the model (empty = none)", initial)? else {
         return Ok(false);
     };
     let prompt = prompt.trim();
@@ -480,7 +480,7 @@ pub fn summary(m: &ModelConfig) -> Vec<String> {
         format!("  Model ID:      {}", m.model),
         format!("  API key:       {}", key_description(m)),
         format!("  Temperature:   {temperature}"),
-        format!("  System prompt: {system}"),
+        format!("  Instructions:  {system}"),
     ]
 }
 
@@ -916,7 +916,7 @@ mod tests {
         assert!(
             ui.log
                 .iter()
-                .any(|l| l == "text System prompt (empty = none) [Be kind.]")
+                .any(|l| l == "text Instructions for the model (empty = none) [Be kind.]")
         );
         assert!(
             ui.log

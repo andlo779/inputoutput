@@ -174,7 +174,7 @@ is created with permissions `0600`, because it can contain API keys.
 | `api_key` | no | The key itself, stored in the file. |
 | `api_key_env` | no | Name of an environment variable that holds the key. Used when `api_key` is not set. |
 | `temperature` | no | 0 to 2. Lower is more focused, higher more varied. Left out = server default. |
-| `system_prompt` | no | Instructions sent before the conversation, e.g. the tone or language of the answers. |
+| `system_prompt` | no | The model's instructions (often called the system prompt), sent before the conversation, e.g. the tone or language of the answers. `/instructions` changes them for one session (see [Instructions](#instructions)). |
 | `context_window` | no | How many tokens the model can take in, e.g. `32768`. Only needed if the server doesn't say (see [Long conversations](#long-conversations)). |
 | `tools` | no | `false`: don't offer tools to this model (see [Tools](#tools)). Default: offered. |
 | `share_profile` | no | `false`: this model doesn't get your profile (see [Your profile](#your-profile)). Default: it does. |
@@ -292,6 +292,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/save [file]` | Save the conversation as a Markdown file (see below). |
 | `/load [file]` | Continue a saved conversation: choose one, or give a file (see below). |
 | `/autosave [on\|off]` | Save conversations automatically, or not (saved in the config). |
+| `/instructions [text]` | What models are told to do, for this session only: opens your editor; `show` prints them, `reset` goes back to each model's own (see below). |
 | `/profile` | Set up or change what models are told about you (see below). |
 | `/history [on\|off\|clear]` | Keep your inputs across sessions, or only for this one; `clear` deletes them (see below). |
 | `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
@@ -371,6 +372,25 @@ says so once and answers without them for the rest of the session. To
 never offer tools to a model, set `"tools": false` for it. With llama.cpp,
 tools need the server to be started with `--jinja`; with vLLM, with
 `--enable-auto-tool-choice` and a `--tool-call-parser`.
+
+### Instructions
+
+Each model can have instructions in the config (`system_prompt`, asked in
+`/add-model` and `/edit-model`): what it should do and how to answer, sent
+before the conversation. `/instructions` changes them for this session
+only, without touching the config:
+
+| Command | |
+|---|---|
+| `/instructions` | Edit them in your editor, starting with the ones in use (see *Writing in your editor* above). |
+| `/instructions Answer in haiku.` | Set them directly; works without a terminal too. |
+| `/instructions show` | Print the ones in use and where they come from. |
+| `/instructions reset` | Go back to each model's own. |
+
+They replace the instructions of every model, so `/model` keeps them (handy
+to compare models), and so does `/clear`; they end when you quit. Saving
+an empty file means no instructions at all for the session. Your profile is
+still added after them. Saved conversations don't include them.
 
 ### Your profile
 

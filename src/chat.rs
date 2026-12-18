@@ -89,6 +89,10 @@ pub struct Session {
     file: Option<PathBuf>,
     /// An auto-save failed and the user was told (once per session).
     autosave_failed: bool,
+    /// Instructions set with `/instructions`: they replace every model's
+    /// own (`system_prompt`) until the program ends or `/instructions
+    /// reset`; `/clear` keeps them. `Some("")`: none at all.
+    instructions: Option<String>,
 }
 
 /// Numbers about a reply, for `/stats`.
@@ -612,6 +616,9 @@ pub enum Command {
     AutoSave(Option<String>),
     /// Set up or change what models are told about the user.
     Profile,
+    /// The instructions for this session: edit, set (text), `show` or
+    /// `reset`.
+    Instructions(Option<String>),
     /// Summarise the older conversation; optional focus.
     Compact(Option<String>),
     /// Input history across sessions: `on`, `off` or `clear`.
@@ -651,6 +658,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "edit" => Command::Edit(arg),
         "autosave" => Command::AutoSave(arg),
         "profile" => Command::Profile,
+        "instructions" => Command::Instructions(arg),
         "compact" => Command::Compact(arg),
         "history" => Command::History(arg),
         "edit-model" => Command::EditModel(arg),
@@ -724,6 +732,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/instructions",
+        description: "change what models are told to do, this session only (show, reset)",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/profile",
         description: "what models are told about you (name, language, …)",
         takes_model: false,
@@ -780,6 +793,11 @@ Commands:
   /save [file]          save the conversation as Markdown
   /load [file]          continue a saved conversation (choose, or a file)
   /autosave [on|off]    save conversations automatically
+  /instructions         change what models are told to do (this session only;
+                        opens your editor with the instructions in use)
+  /instructions show    show the instructions in use
+  /instructions reset   go back to each model's own instructions
+  /instructions TEXT    set them directly, e.g. /instructions Be brief.
   /profile              what models are told about you (name, language, …)
   /history [on|off|clear]  keep inputs across sessions, or delete them
   /thinking [on|off]    show or hide the thinking of reasoning models
@@ -910,6 +928,25 @@ fn context_warning(used: u64, limit: u64, warned: &mut u8) -> Option<String> {
     } else {
         format!("This conversation uses {used} of {limit} tokens. /compact makes room.")
     })
+}
+
+/// `model` as it is sent: with the session's instructions instead of its
+/// own, if set, then the user's profile, if it shares it.
+fn request_model<'m>(
+    config: &Config,
+    session: &Session,
+    model: &'m ModelConfig,
+) -> std::borrow::Cow<'m, ModelConfig> {
+    match &session.instructions {
+        None => config.request_model(model),
+        Some(instructions) => {
+            let model = ModelConfig {
+                system_prompt: Some(instructions.clone()),
+                ..model.clone()
+            };
+            std::borrow::Cow::Owned(config.request_model(&model).into_owned())
+        }
+    }
 }
 
 pub struct Repl<'a> {
@@ -1058,6 +1095,9 @@ impl Repl<'_> {
                 }
                 Some(Command::Load(file)) => self.load(&mut session, file.as_deref(), &mut out)?,
                 Some(Command::Profile) => self.wizard(&mut out, Self::profile, None)?,
+                Some(Command::Instructions(what)) => {
+                    self.instructions(&mut session, what.as_deref(), &mut input, &mut out)?;
+                }
                 Some(Command::Compact(focus)) => {
                     self.compact(&mut session, focus.as_deref(), &mut out)?
                 }
@@ -1121,8 +1161,7 @@ impl Repl<'_> {
             return self.no_model(out);
         };
         let api_key = model.api_key();
-        // With the user's profile in its instructions, if it shares it.
-        let model = self.config.request_model(model);
+        let model = request_model(&self.config, session, model);
         let model = model.as_ref();
 
         // Markdown is formatted only with colours in a terminal of known
@@ -1329,7 +1368,7 @@ impl Repl<'_> {
             };
         }
         let api_key = model.api_key();
-        let model = self.config.request_model(model);
+        let model = request_model(&self.config, session, model);
         let model = model.as_ref();
 
         let shown = older
@@ -1532,6 +1571,116 @@ impl Repl<'_> {
         match std::fs::write(&path, save::markdown(history, &now)) {
             Ok(()) => writeln!(out, "{}\n", saved_line(history, &shown)),
             Err(e) => writeln!(out, "error: could not save to {shown}: {e}\n"),
+        }
+    }
+
+    /// `/instructions`: without `what`, edit the instructions in use in the
+    /// user's editor; `show` prints them, `reset` goes back to each model's
+    /// own; any other text becomes the instructions. For this session only.
+    fn instructions(
+        &mut self,
+        session: &mut Session,
+        what: Option<&str>,
+        input: &mut impl InputSource,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        // Owned: the editor may need `self` (asking for it).
+        let active = self.config.active();
+        let own = active
+            .and_then(|m| m.system_prompt.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let name = active.map_or("the model", |m| m.name.as_str()).to_string();
+        let current = match &session.instructions {
+            Some(set) => Some(set.clone()).filter(|s| !s.is_empty()),
+            None => own.clone(),
+        };
+        let current = current.as_deref();
+        let new = match what {
+            Some("show") => {
+                let (heading, note) = match (&session.instructions, current) {
+                    (Some(_), Some(_)) => (
+                        "Instructions for this session:".to_string(),
+                        "/instructions reset goes back to each model's own.",
+                    ),
+                    (Some(_), None) => {
+                        return writeln!(
+                            out,
+                            "No instructions for this session. /instructions reset goes back \
+                             to each model's own.\n"
+                        );
+                    }
+                    (None, Some(_)) => (
+                        format!("{name}'s own instructions, from the config:"),
+                        "/instructions changes them for this session.",
+                    ),
+                    (None, None) => {
+                        return writeln!(
+                            out,
+                            "No instructions: {name} has none in the config. /instructions \
+                             writes some for this session.\n"
+                        );
+                    }
+                };
+                let text = current.unwrap_or_default();
+                return writeln!(out, "{heading}\n\n{text}\n\n{note}\n");
+            }
+            Some("reset") => {
+                if session.instructions.take().is_none() {
+                    return writeln!(
+                        out,
+                        "No instructions set for this session; each model uses its own.\n"
+                    );
+                }
+                let now = if own.is_some() {
+                    format!("{name} uses its own from the config again")
+                } else {
+                    format!("{name} has none of its own")
+                };
+                return writeln!(out, "Instructions reset: {now}.\n");
+            }
+            Some(text) => text.to_string(),
+            None => {
+                if self.ui.is_none() {
+                    return writeln!(
+                        out,
+                        "Without a terminal, give the text: /instructions Answer briefly.\n"
+                    );
+                }
+                let Some(editor) = self.editor(out)? else {
+                    return Ok(());
+                };
+                out.flush()?;
+                let edited = input.edit_text(current.unwrap_or_default(), &editor);
+                self.editor_closed();
+                match edited {
+                    Ok(text) => text.trim().to_string(),
+                    Err(e) if e.get_ref().is_some_and(|e| e.is::<NeedsTerminal>()) => {
+                        return writeln!(out, "This command needs an interactive terminal.\n");
+                    }
+                    Err(e) => return writeln!(out, "error: {e}\n"),
+                }
+            }
+        };
+        if new == current.unwrap_or_default() {
+            return writeln!(out, "Instructions unchanged.\n");
+        }
+        let words = new.split_whitespace().count();
+        session.instructions = Some(new);
+        if words == 0 {
+            writeln!(
+                out,
+                "No instructions for this session: models get none of their own either.\n\
+                 /instructions reset goes back to each model's own.\n"
+            )
+        } else {
+            let plural = if words == 1 { "" } else { "s" };
+            writeln!(
+                out,
+                "Instructions set for this session ({words} word{plural}). They replace each \
+                 model's own until you quit or /instructions reset.\n"
+            )
         }
     }
 
@@ -3609,6 +3758,12 @@ mod tests {
                         .push((initial.map(str::to_string), editor.to_string()));
                     Ok("written".into())
                 }
+                fn edit_text(&mut self, initial: &str, editor: &str) -> io::Result<String> {
+                    self.edits
+                        .borrow_mut()
+                        .push((Some(initial.to_string()), editor.to_string()));
+                    Ok("  Answer in haiku.\n".into())
+                }
             }
             let (_tx, interrupts) = Interrupts::manual();
             let mut repl = Repl {
@@ -3981,6 +4136,116 @@ mod tests {
         assert!(a.contains("Christmas is on 24 December."), "{a}");
         // "b" doesn't share it (and has no system prompt of its own).
         assert_eq!(system(1), None);
+    }
+
+    #[test]
+    fn instructions_replace_every_models_own_for_the_session() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&format!(
+            r#"{{
+  "active_model": "a",
+  "profile": {{"region": "Sweden"}},
+  "models": [
+    {{"name": "a", "base_url": "{u}", "model": "m", "system_prompt": "Be brief."}},
+    {{"name": "b", "base_url": "{u}", "model": "m", "share_profile": false}}
+  ]
+}}"#,
+            u = server.uri()
+        ));
+        let out = fx.run_plain(
+            "/instructions show
+/instructions Answer in German.
+hi
+/model b
+hi
+/clear
+hi
+             /instructions show
+/instructions Answer in German.
+/instructions reset
+hi
+             /instructions reset
+/instructions show
+/instructions
+",
+        );
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        let system = |i: usize| -> Option<String> {
+            let body: Value = serde_json::from_slice(&requests[i].body).unwrap();
+            let first = &body["messages"][0];
+            (first["role"] == "system").then(|| first["content"].as_str().unwrap().to_string())
+        };
+        // Instead of "a"'s own, still followed by the profile.
+        let a = system(0).unwrap();
+        assert!(a.starts_with("Answer in German.\n\nAbout the user"), "{a}");
+        // Also for "b" (no profile), and after /clear.
+        assert_eq!(system(1).as_deref(), Some("Answer in German."));
+        assert_eq!(system(2).as_deref(), Some("Answer in German."));
+        // Reset: "b" has none of its own.
+        assert_eq!(system(3), None);
+        assert_eq!(requests.len(), 4);
+
+        assert!(
+            out.contains("a's own instructions, from the config:\n\nBe brief.\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Instructions set for this session (3 words)."),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "Instructions for this session:\n\nAnswer in German.\n\n/instructions reset"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Instructions unchanged."), "{out}");
+        assert!(
+            out.contains("Instructions reset: b has none of its own."),
+            "{out}"
+        );
+        assert!(
+            out.contains("No instructions set for this session; each model uses its own."),
+            "{out}"
+        );
+        assert!(
+            out.contains("No instructions: b has none in the config."),
+            "{out}"
+        );
+        assert!(
+            out.contains("Without a terminal, give the text: /instructions Answer briefly."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn instructions_are_edited_in_the_editor() {
+        let fx = Fixture::new(
+            r#"{"active_model": "a", "models": [
+                {"name": "a", "base_url": "http://127.0.0.1:9/v1", "model": "m",
+                 "system_prompt": "Be brief."}]}"#,
+        );
+        let (out, edits) = fx.run_editing(
+            "/instructions
+/instructions show
+",
+            vec![],
+            Some("nano"),
+        );
+        // Starts with the instructions in use; the input line isn't touched.
+        assert_eq!(edits, [(Some("Be brief.".into()), "nano".into())]);
+        assert!(
+            out.contains("Instructions set for this session (3 words)."),
+            "{out}"
+        );
+        assert!(out.contains("\n\nAnswer in haiku.\n"), "{out}");
+        assert!(!out.contains("Enter sends it"), "{out}");
+        // Session only: the config keeps its own.
+        assert_eq!(
+            fx.config().models[0].system_prompt.as_deref(),
+            Some("Be brief.")
+        );
     }
 
     #[test]
