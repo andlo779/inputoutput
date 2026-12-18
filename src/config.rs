@@ -41,6 +41,14 @@ pub const DEFAULT_TEMPLATE: &str = r#"{
     //   "api_key": ""
     // }
   ]
+  // Tools from MCP servers (same shape as in other apps), e.g.:
+  // ,"mcpServers": {
+  //   "files": {
+  //     "command": "npx",
+  //     "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/notes"],
+  //     "allowed_tools": ["read_text_file"]   // run without asking
+  //   }
+  // }
 }
 "#;
 
@@ -109,6 +117,14 @@ pub struct Config {
     /// `false`: the user chose "never" for the profile question at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_for_profile: Option<bool>,
+    /// MCP servers whose tools models can use, by name (the standard
+    /// shape other apps use too).
+    #[serde(
+        rename = "mcpServers",
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +360,7 @@ impl Config {
                 "\"history_size\" must be between 1 and {MAX_HISTORY_SIZE}"
             ));
         }
+        problems.extend(crate::mcp::problems(&self.mcp_servers));
         problems
     }
 }

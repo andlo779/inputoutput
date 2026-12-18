@@ -9,6 +9,7 @@ mod config;
 mod highlight;
 mod input;
 mod markdown;
+mod mcp;
 mod resume;
 mod save;
 mod sse;
@@ -270,6 +271,8 @@ fn chat(loaded: &config::Loaded, start: cli::Start) -> anyhow::Result<()> {
             save::conversations_dir(&home, xdg.as_deref())
         }),
         env_editor: input::env_editor(),
+        // Local servers' messages go to a log each, not the terminal.
+        mcp: mcp::Mcp::start(&rt, &config.mcp_servers, xdg::mcp_log_dir().as_deref()),
     };
     if terminal {
         let file = loaded

@@ -49,6 +49,14 @@ pub fn message_file() -> Option<PathBuf> {
     Some(state_dir(&home, state.as_deref()).join(format!("message-{}.md", std::process::id())))
 }
 
+/// The folder for MCP servers' logs (what local servers write to
+/// stderr), in the state folder. `None` without a home folder.
+pub fn mcp_log_dir() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let state = std::env::var("XDG_STATE_HOME").ok();
+    Some(state_dir(&home, state.as_deref()).join("mcp"))
+}
+
 /// Make sure `path` exists and only its owner can read it (0600); its
 /// folder is created as 0700 if missing. For files that may hold anything
 /// the user typed.

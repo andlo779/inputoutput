@@ -15,6 +15,7 @@ use crate::clipboard;
 use crate::config::{self, Config, Edit, ModelConfig, Profile};
 use crate::input::{self, Input, InputSource};
 use crate::markdown;
+use crate::mcp::{self, Approval, Mcp};
 use crate::resume::{self, Resume};
 use crate::save;
 use crate::status::{self, State};
@@ -24,7 +25,7 @@ use crate::wizard::{self, ListModels, Ui};
 
 /// Most rounds of tool use for one message; the last round offers no
 /// tools, so the model has to answer.
-const MAX_TOOL_ROUNDS: usize = 5;
+const MAX_TOOL_ROUNDS: usize = 10;
 /// A rough count for an image, when the server doesn't say (models use
 /// from about 250 to over 1000 tokens per image).
 const IMAGE_TOKENS: usize = 1000;
@@ -311,7 +312,38 @@ impl Session {
         api_key: Option<&str>,
         text: &str,
         tools: &[serde_json::Value],
+        on_delta: impl FnMut(Delta),
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Reply, ClientError> {
+        let tools = Toolset {
+            definitions: tools.to_vec(),
+            mcp: None,
+        };
+        self.send_with(
+            client,
+            model,
+            api_key,
+            text,
+            &tools,
+            on_delta,
+            |_| Approval::Deny,
+            cancel,
+        )
+        .await
+    }
+
+    /// `send` with MCP tools: a call of one runs only if it is allowed,
+    /// or `approve` says so (asking the user).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_with(
+        &mut self,
+        client: &Client,
+        model: &ModelConfig,
+        api_key: Option<&str>,
+        text: &str,
+        tools: &Toolset<'_>,
         mut on_delta: impl FnMut(Delta),
+        mut approve: impl FnMut(&mcp::Request) -> Approval,
         cancel: impl Future<Output = ()>,
     ) -> Result<Reply, ClientError> {
         let start = self.history.len();
@@ -337,11 +369,11 @@ impl Session {
         if !images.is_empty() {
             self.no_images.remove(&model.name);
         }
-        let outcome = loop {
+        let outcome = 'rounds: loop {
             let send_images = !self.no_images.contains(&model.name);
             self.images_sent = send_images && self.history.iter().any(|m| !m.images.is_empty());
             let offered = if round + 1 < MAX_TOOL_ROUNDS && !self.no_tools.contains(&model.name) {
-                tools
+                &tools.definitions[..]
             } else {
                 &[]
             };
@@ -404,7 +436,33 @@ impl Session {
                         ..from_model(Role::Assistant, answer.text)
                     });
                     for call in &calls {
-                        let done = tools::run(call);
+                        let mcp_tool = tools
+                            .mcp
+                            .and_then(|mcp| Some((mcp, mcp.find(&call.function.name)?)));
+                        let done = match mcp_tool {
+                            None => tools::run(call),
+                            Some((mcp, (server, tool))) => {
+                                let request = mcp::Request {
+                                    server: &server,
+                                    tool: &tool,
+                                    arguments: &call.function.arguments,
+                                };
+                                let call = mcp_call(mcp, &request, &mut approve);
+                                match tokio::select! {
+                                    done = call => Some(done),
+                                    () = &mut cancel => None,
+                                } {
+                                    Some(done) => done,
+                                    // Stopped while it ran: the turn goes
+                                    // (a call without its result can't be
+                                    // sent again).
+                                    None => {
+                                        partial.clear();
+                                        break 'rounds None;
+                                    }
+                                }
+                            }
+                        };
                         on_delta(Delta::Tool(&done.label));
                         self.history.push(Message {
                             tool_call_id: Some(call.id.clone()),
@@ -459,6 +517,101 @@ impl Session {
         self.last_typed = typed;
         self.last_images = images;
         reply
+    }
+}
+
+/// Ask the user whether an MCP tool may run: what it is and its
+/// arguments, then Yes / Always (this session) / No. Cancelled means no.
+fn ask_approval(
+    request: &mcp::Request,
+    view: &mut ReplyView,
+    out: &mut impl Write,
+    ui: &mut dyn Ui,
+    color: bool,
+) -> io::Result<Approval> {
+    view.pause(out)?;
+    let bold = console::Style::new().bold().force_styling(color);
+    let dim = console::Style::new().dim().force_styling(color);
+    writeln!(
+        out,
+        "⚙ {} wants to run {}",
+        request.server,
+        bold.apply_to(request.tool)
+    )?;
+    let arguments = request.shown_arguments(12);
+    for line in arguments.lines() {
+        writeln!(out, "  {}", dim.apply_to(line))?;
+    }
+    out.flush()?;
+    let items = [
+        "Yes".to_string(),
+        format!("Always allow {} (this session)", request.tool),
+        "No".to_string(),
+    ];
+    let answer = match ui.select("Allow it?", &items, 0)? {
+        Some(0) => Approval::Once,
+        Some(1) => Approval::Always,
+        _ => Approval::Deny,
+    };
+    view.resume(out)?;
+    Ok(answer)
+}
+
+/// The tools offered for a reply.
+#[derive(Default)]
+pub struct Toolset<'a> {
+    /// OpenAI `tools` entries (built-in and MCP).
+    pub definitions: Vec<serde_json::Value>,
+    /// Where calls of MCP tools go.
+    pub mcp: Option<&'a Mcp>,
+}
+
+/// The tools for `model`: none if it doesn't use tools; else the built-in
+/// ones and those of the ready MCP servers (`only_allowed`: just the ones
+/// that run without asking).
+fn toolset<'a>(model: &ModelConfig, mcp: Option<&'a Mcp>, only_allowed: bool) -> Toolset<'a> {
+    if !model.uses_tools() {
+        return Toolset::default();
+    }
+    let mut definitions = tools::definitions();
+    if let Some(mcp) = mcp {
+        definitions.extend(mcp.definitions(only_allowed));
+    }
+    Toolset { definitions, mcp }
+}
+
+/// Run an MCP tool call if it is allowed or the user approves it.
+async fn mcp_call(
+    mcp: &Mcp,
+    request: &mcp::Request<'_>,
+    approve: &mut impl FnMut(&mcp::Request) -> Approval,
+) -> tools::Outcome {
+    let (server, tool) = (request.server, request.tool);
+    let allowed = mcp.allowed(server, tool)
+        || match approve(request) {
+            Approval::Once => true,
+            Approval::Always => {
+                mcp.allow(server, tool);
+                true
+            }
+            Approval::Deny => false,
+        };
+    if !allowed {
+        return tools::Outcome {
+            label: format!("{tool} ({server}): not allowed"),
+            result: serde_json::json!({"error": "The user did not allow this tool call."})
+                .to_string(),
+        };
+    }
+    match mcp.call(server, tool, request.arguments).await {
+        Ok(result) => tools::Outcome {
+            label: format!("used {tool} ({server})"),
+            result,
+        },
+        Err(e) => tools::Outcome {
+            label: format!("{tool} ({server}) failed: {e}"),
+            result: serde_json::json!({"error": e}).to_string(),
+        },
     }
 }
 
@@ -558,7 +711,7 @@ pub fn answer_once(
     let mut write_err = None;
     let mut ends_with_newline = true;
     interrupts.capture();
-    let tools = offered_tools(model);
+    let tools = toolset(model, None, true).definitions;
     let result = rt.block_on(session.send(
         client,
         model,
@@ -616,6 +769,8 @@ pub enum Command {
     AutoSave(Option<String>),
     /// Set up or change what models are told about the user.
     Profile,
+    /// The MCP servers, their state and tools.
+    Mcp,
     /// The instructions for this session: edit, set (text), `show` or
     /// `reset`.
     Instructions(Option<String>),
@@ -659,6 +814,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "autosave" => Command::AutoSave(arg),
         "profile" => Command::Profile,
         "instructions" => Command::Instructions(arg),
+        "mcp" => Command::Mcp,
         "compact" => Command::Compact(arg),
         "history" => Command::History(arg),
         "edit-model" => Command::EditModel(arg),
@@ -742,6 +898,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         takes_model: false,
     },
     CommandInfo {
+        name: "/mcp",
+        description: "MCP servers: their state and tools",
+        takes_model: false,
+    },
+    CommandInfo {
         name: "/history",
         description: "input history across sessions (on/off/clear)",
         takes_model: false,
@@ -799,6 +960,7 @@ Commands:
   /instructions reset   go back to each model's own instructions
   /instructions TEXT    set them directly, e.g. /instructions Be brief.
   /profile              what models are told about you (name, language, …)
+  /mcp                  MCP servers: their state and tools
   /history [on|off|clear]  keep inputs across sessions, or delete them
   /thinking [on|off]    show or hide the thinking of reasoning models
   /format [on|off]      turn formatting of replies (Markdown) on or off
@@ -972,12 +1134,15 @@ pub struct Repl<'a> {
     pub conversations: Option<PathBuf>,
     /// The editor from `$VISUAL` / `$EDITOR`, if set.
     pub env_editor: Option<String>,
+    /// The MCP servers (started before the chat).
+    pub mcp: Mcp,
 }
 
 impl Repl<'_> {
     /// Read inputs until end of input, Ctrl+D or `/exit`.
     pub fn run(&mut self, input: impl InputSource, mut out: impl Write) -> io::Result<()> {
         let result = self.chat(input, &mut out);
+        self.rt.block_on(self.mcp.shutdown());
         // The chat is over: nothing for the terminal to show any more.
         let cleared = self.status(State::Clear, "", &mut out);
         result?;
@@ -1033,6 +1198,7 @@ impl Repl<'_> {
         loop {
             // E.g. after the first auto-save, /load or /clear.
             self.report_resume(session.file.as_deref(), &mut out)?;
+            self.report_mcp_failures(&mut out)?;
             input.set_model_names(&names(&self.config));
             // How full the context is, in a terminal (piped output stays
             // as it is).
@@ -1095,6 +1261,7 @@ impl Repl<'_> {
                 }
                 Some(Command::Load(file)) => self.load(&mut session, file.as_deref(), &mut out)?,
                 Some(Command::Profile) => self.wizard(&mut out, Self::profile, None)?,
+                Some(Command::Mcp) => self.list_mcp(&mut out)?,
                 Some(Command::Instructions(what)) => {
                     self.instructions(&mut session, what.as_deref(), &mut input, &mut out)?;
                 }
@@ -1157,6 +1324,8 @@ impl Repl<'_> {
 
     /// Stream one reply to `out`; Ctrl+C stops it.
     fn reply(&mut self, session: &mut Session, text: &str, out: &mut impl Write) -> io::Result<()> {
+        let uses_tools = self.config.active().is_some_and(ModelConfig::uses_tools);
+        self.wait_for_mcp(uses_tools, out)?;
         let Some(model) = self.config.active() else {
             return self.no_model(out);
         };
@@ -1178,23 +1347,41 @@ impl Repl<'_> {
         );
         self.status(State::Working, "Writing a reply", out)?;
         view.start(out)?;
-        let mut write_err = None;
         self.interrupts.capture();
-        let tools = offered_tools(model);
-        let result = self.rt.block_on(session.send(
+        // Nobody to ask without a terminal: only tools that don't ask.
+        let tools = toolset(model, Some(&self.mcp), self.ui.is_none());
+        let shared = std::cell::RefCell::new((view, &mut *out, None::<io::Error>));
+        let ui = &mut self.ui;
+        let color = self.color;
+        let result = self.rt.block_on(session.send_with(
             self.client,
             model,
             api_key.as_deref(),
             text,
             &tools,
             |delta| {
-                if write_err.is_none() {
-                    write_err = view.delta(delta, out).err();
+                let (view, out, err) = &mut *shared.borrow_mut();
+                if err.is_none() {
+                    *err = view.delta(delta, *out).err();
+                }
+            },
+            |request| {
+                let (view, out, err) = &mut *shared.borrow_mut();
+                let Some(ui) = ui.as_mut().filter(|_| err.is_none()) else {
+                    return Approval::Deny;
+                };
+                match ask_approval(request, view, *out, ui.as_mut(), color) {
+                    Ok(answer) => answer,
+                    Err(e) => {
+                        *err = Some(e);
+                        Approval::Deny
+                    }
                 }
             },
             self.interrupts.next(),
         ));
         self.interrupts.release();
+        let (mut view, out, write_err) = shared.into_inner();
         if let Some(e) = write_err {
             return Err(e);
         }
@@ -1233,6 +1420,82 @@ impl Repl<'_> {
             }
         }
         self.autosave(session, out)
+    }
+
+    /// Before a reply: wait for MCP servers that are still starting (their
+    /// tools would be missing); Ctrl+C stops waiting.
+    fn wait_for_mcp(&mut self, uses_tools: bool, out: &mut impl Write) -> io::Result<()> {
+        let starting = self.mcp.starting();
+        if starting.is_empty() || !uses_tools {
+            return Ok(());
+        }
+        let dim = console::Style::new().dim().force_styling(self.color);
+        let which = starting.join(", ");
+        writeln!(
+            out,
+            "{}",
+            dim.apply_to(format!(
+                "Waiting for MCP servers to start: {which} (Ctrl+C: answer without them)"
+            ))
+        )?;
+        out.flush()?;
+        self.interrupts.capture();
+        let waited = self.rt.block_on(async {
+            tokio::select! {
+                () = self.mcp.wait() => true,
+                () = self.interrupts.next() => false,
+            }
+        });
+        self.interrupts.release();
+        if !waited {
+            writeln!(
+                out,
+                "{}",
+                dim.apply_to("Not waiting: answering without them.")
+            )?;
+        }
+        self.report_mcp_failures(out)
+    }
+
+    /// Tell the user about MCP servers that couldn't start (each once).
+    fn report_mcp_failures(&self, out: &mut impl Write) -> io::Result<()> {
+        let failures = self.mcp.new_failures();
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let yellow = console::Style::new().yellow().force_styling(self.color);
+        for (name, problem) in &failures {
+            writeln!(
+                out,
+                "{}",
+                yellow.apply_to(format!(
+                    "! MCP server \"{name}\" could not start: {problem}"
+                ))
+            )?;
+        }
+        writeln!(out, "  /mcp shows all servers.\n")
+    }
+
+    /// `/mcp`: the servers, their state and tools.
+    fn list_mcp(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.mcp.is_empty() {
+            return writeln!(
+                out,
+                "No MCP servers. Add them to \"mcpServers\" in {} (see the README), \
+                 then restart.\n",
+                self.config_path.display()
+            );
+        }
+        // Shown here: no separate warning needed.
+        self.mcp.new_failures();
+        writeln!(out, "MCP servers:")?;
+        for line in self.mcp.describe() {
+            writeln!(out, "{line}")?;
+        }
+        writeln!(
+            out,
+            "\nTools ask before they run, unless in \"allowed_tools\" or allowed this session.\n"
+        )
     }
 
     /// Tell the terminal what the chat is doing (OSC 7501), in a terminal
@@ -2304,14 +2567,6 @@ impl OwnedEdit {
 }
 
 /// The tool definitions offered to `model` (none if it has tools off).
-fn offered_tools(model: &ModelConfig) -> Vec<serde_json::Value> {
-    if model.uses_tools() {
-        tools::definitions()
-    } else {
-        Vec::new()
-    }
-}
-
 /// The user filled in a profile (so models can be asked to share it).
 fn has_profile(config: &Config) -> bool {
     config.profile.as_ref().is_some_and(|p| !p.is_empty())
@@ -2442,22 +2697,7 @@ impl ReplyView {
                 self.thinking_text(text, out)?;
             }
             Delta::Tool(text) | Delta::Note(text) => {
-                self.clear_indicator(out)?;
-                // End what this round showed: its thinking or text.
-                match self.phase {
-                    Phase::Waiting => {}
-                    Phase::Thinking => {
-                        if self.wrote_thinking {
-                            writeln!(out)?;
-                        }
-                    }
-                    Phase::Answer => {
-                        self.format_line(out, true)?;
-                        if !self.ends_with_newline {
-                            writeln!(out)?;
-                        }
-                    }
-                }
+                self.pause(out)?;
                 let mark = if matches!(delta, Delta::Tool(_)) {
                     "⚙ "
                 } else {
@@ -2465,15 +2705,7 @@ impl ReplyView {
                 };
                 writeln!(out, "{}", self.dim.apply_to(format!("{mark}{text}")))?;
                 // Another round follows.
-                self.phase = Phase::Waiting;
-                self.wrote_thinking = false;
-                self.pending_newlines = 0;
-                self.at_line_start = true;
-                self.ends_with_newline = true;
-                if self.use_indicator {
-                    self.indicator = true;
-                    write!(out, "thinking…")?;
-                }
+                self.resume(out)?;
             }
             Delta::Text(text) => {
                 if self.phase != Phase::Answer {
@@ -2564,6 +2796,42 @@ impl ReplyView {
             write!(out, "\x1b[{up}A")?;
         }
         write!(out, "\x1b[J{text}")
+    }
+
+    /// End what this round showed (its thinking or text) so lines can be
+    /// written below it, e.g. a tool or a question to the user.
+    fn pause(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.clear_indicator(out)?;
+        match self.phase {
+            Phase::Waiting => {}
+            Phase::Thinking => {
+                if self.wrote_thinking {
+                    writeln!(out)?;
+                }
+            }
+            Phase::Answer => {
+                self.format_line(out, true)?;
+                if !self.ends_with_newline {
+                    writeln!(out)?;
+                }
+            }
+        }
+        self.phase = Phase::Waiting;
+        self.wrote_thinking = false;
+        self.pending_newlines = 0;
+        self.at_line_start = true;
+        self.ends_with_newline = true;
+        Ok(())
+    }
+
+    /// Wait for the next round after `pause`: "thinking…" again.
+    fn resume(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.use_indicator && !self.indicator {
+            self.indicator = true;
+            write!(out, "thinking…")?;
+            out.flush()?;
+        }
+        Ok(())
     }
 
     fn clear_indicator(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -2825,6 +3093,225 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// A small MCP server with one tool, `echo`, that returns its text.
+    struct EchoServer;
+    impl rmcp::ServerHandler for EchoServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = rmcp::model::ServerConfig::default();
+            info.capabilities.tools = Some(Default::default());
+            info
+        }
+        async fn list_tools(
+            &self,
+            _: Option<rmcp::model::PaginatedRequestParams>,
+            _: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            });
+            let Value::Object(schema) = schema else {
+                unreachable!()
+            };
+            Ok(rmcp::model::ListToolsResult {
+                tools: vec![rmcp::model::Tool::new("echo", "Repeat the text.", schema)],
+                ..Default::default()
+            })
+        }
+        async fn call_tool(
+            &self,
+            request: rmcp::model::CallToolRequestParams,
+            _: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            let text = request
+                .arguments
+                .and_then(|a| a.get("text").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            Ok(
+                rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                    format!("echo: {text}"),
+                )])
+                .into(),
+            )
+        }
+    }
+
+    /// The MCP server "t" with `EchoServer`, connected in memory.
+    async fn echo_mcp(allowed: &[&str]) -> Mcp {
+        use rmcp::ServiceExt;
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let running = EchoServer.serve(theirs).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let config = mcp::ServerConfig {
+            command: Some("echo-server".into()),
+            allowed_tools: allowed.iter().map(|t| (*t).to_string()).collect(),
+            ..Default::default()
+        };
+        Mcp::connected("t", config, ours).await
+    }
+
+    /// A model that calls `t__echo` if offered, and then repeats the
+    /// result.
+    struct EchoModel;
+    impl Respond for EchoModel {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let offered = body["tools"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "t__echo"));
+            let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+            let sse = if offered && last["role"] == "user" {
+                let call = serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                    "index": 0, "id": "call_1", "type": "function",
+                    "function": {"name": "t__echo", "arguments": "{\"text\": \"hi\"}"}}]}}]});
+                format!("data: {call}\n\n{DONE_EVENT}")
+            } else if last["role"] == "tool" {
+                let said = last["content"].as_str().unwrap();
+                format!("{}{DONE_EVENT}", delta_event(&format!("Tool said: {said}")))
+            } else {
+                format!("{}{DONE_EVENT}", delta_event("No tool."))
+            };
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_run_only_when_allowed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(EchoModel)
+            .mount(&server)
+            .await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let mcp = echo_mcp(&[]).await;
+        let tools = toolset(&m, Some(&mcp), false);
+        assert!(
+            tools
+                .definitions
+                .iter()
+                .any(|d| d["function"]["name"] == "t__echo"
+                    && d["function"]["parameters"]["required"][0] == "text")
+        );
+        // Without a terminal only allowed tools are offered.
+        assert!(
+            toolset(&m, Some(&mcp), true)
+                .definitions
+                .iter()
+                .all(|d| d["function"]["name"] != "t__echo")
+        );
+
+        let mut s = Session::new();
+        let mut asked = Vec::new();
+        let mut answers = vec![Approval::Always, Approval::Deny];
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let reply = s
+                .send_with(
+                    &client,
+                    &m,
+                    None,
+                    "echo hi",
+                    &tools,
+                    |d| {
+                        if let Delta::Tool(t) = d {
+                            seen.push(t.to_string());
+                        }
+                    },
+                    |r| {
+                        asked.push(format!("{}/{} {}", r.server, r.tool, r.arguments));
+                        answers.pop().unwrap()
+                    },
+                    std::future::pending(),
+                )
+                .await
+                .unwrap();
+            seen.push(format!("{reply:?}"));
+        }
+        assert_eq!(
+            seen,
+            [
+                "echo (t): not allowed",
+                "Complete(\"Tool said: {\\\"error\\\":\\\"The user did not allow this tool call.\\\"}\")",
+                "used echo (t)",
+                "Complete(\"Tool said: echo: hi\")",
+                // Allowed for the session: not asked again.
+                "used echo (t)",
+                "Complete(\"Tool said: echo: hi\")",
+            ]
+        );
+        assert_eq!(asked, [r#"t/echo {"text": "hi"}"#; 2]);
+        assert!(mcp.allowed("t", "echo"));
+        mcp.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn allowed_mcp_tools_dont_ask() {
+        let mcp = echo_mcp(&["echo"]).await;
+        assert!(mcp.allowed("t", "echo"));
+        assert!(!mcp.allowed("t", "other"));
+        assert_eq!(mcp.definitions(true).len(), 1);
+        assert_eq!(mcp.find("t__echo"), Some(("t".into(), "echo".into())));
+        assert_eq!(mcp.find("t__nope"), None);
+        let request = mcp::Request {
+            server: "t",
+            tool: "echo",
+            arguments: r#"{"text": "yo"}"#,
+        };
+        let done = mcp_call(&mcp, &request, &mut |_| panic!("asked")).await;
+        assert_eq!(done.label, "used echo (t)");
+        assert_eq!(done.result, "echo: yo");
+        let bad = mcp::Request {
+            arguments: "[1]",
+            ..request
+        };
+        let done = mcp_call(&mcp, &bad, &mut |_| panic!("asked")).await;
+        assert_eq!(
+            done.label,
+            "echo (t) failed: the arguments must be a JSON object"
+        );
+        let lines = mcp.describe().join("\n");
+        assert!(lines.contains("t  ready, 1 tool"), "{lines}");
+        assert!(lines.contains("tools: echo (allowed)"), "{lines}");
+        mcp.shutdown().await;
+        assert!(mcp.describe()[0].contains("stopped"));
+    }
+
+    #[test]
+    fn approval_shows_the_call_and_asks() {
+        let request = mcp::Request {
+            server: "files",
+            tool: "write_file",
+            arguments: r#"{"path": "a.txt"}"#,
+        };
+        for (answer, expected) in [
+            (A::Pick(0), Approval::Once),
+            (A::Pick(1), Approval::Always),
+            (A::Pick(2), Approval::Deny),
+            (A::Cancel, Approval::Deny),
+        ] {
+            let mut ui = ScriptedUi::new(vec![answer]);
+            let mut view = ReplyView::new(false, false, false, None);
+            let mut out = Vec::new();
+            let got = ask_approval(&request, &mut view, &mut out, &mut ui, false).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "⚙ files wants to run write_file\n  {\n    \"path\": \"a.txt\"\n  }\n"
+            );
+            assert!(
+                ui.log
+                    .iter()
+                    .any(|l| l.contains("Always allow write_file (this session)")),
+                "{:?}",
+                ui.log
+            );
+        }
     }
 
     /// Send with the real tools; returns the reply and what was shown.
@@ -3539,6 +4026,7 @@ mod tests {
             resume: None,
             conversations: None,
             env_editor: None,
+            mcp: Mcp::default(),
         }
     }
 
@@ -3695,6 +4183,7 @@ mod tests {
                 resume: Resume::new(RESUME_TOKEN.into(), 42),
                 conversations: Some(dir.to_path_buf()),
                 env_editor: None,
+                mcp: Mcp::default(),
             };
             let mut out = Vec::new();
             repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
@@ -3723,6 +4212,7 @@ mod tests {
                 resume: None,
                 conversations: conversations.map(Path::to_path_buf),
                 env_editor: None,
+                mcp: Mcp::default(),
             };
             let mut out = Vec::new();
             repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
@@ -3779,6 +4269,7 @@ mod tests {
                 resume: None,
                 conversations: None,
                 env_editor: env_editor.map(str::to_string),
+                mcp: Mcp::default(),
             };
             let edits = std::rc::Rc::default();
             let source = Editing {
@@ -3953,6 +4444,7 @@ mod tests {
             resume: None,
             conversations: None,
             env_editor: None,
+            mcp: Mcp::default(),
         };
         // The file gets broken by hand while the app runs.
         std::fs::write(&fx.path, "{ broken").unwrap();

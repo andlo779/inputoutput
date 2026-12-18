@@ -16,6 +16,9 @@ dirs = "7.0.0"
 jiff = "1.1.1"
 jsonc-parser = { version = "0.34.2", features = ["serde", "cst"] }
 reedline = "0.53.0"
+# Model Context Protocol client (official SDK): local servers over stdio,
+# remote ones over Streamable HTTP (same reqwest as ours).
+rmcp = { version = "3.16.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -24,10 +27,12 @@ sha2 = "0.11.3"
 # bat uses. Pure-Rust regex engine (no C library to build).
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "signal"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "signal", "process"] }
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 
 [dev-dependencies]
+# A small MCP server for the tests.
+rmcp = { version = "3.16.0", default-features = false, features = ["server", "client", "transport-async-rw"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "net"] }
 wiremock = "0.6.5"

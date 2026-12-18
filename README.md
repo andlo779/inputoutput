@@ -191,6 +191,7 @@ These settings sit next to `active_model` instead of in a model entry:
 | `status_reports` | `true` | Tell the terminal when a reply is being written, finished or failed (see [Terminal support](#terminal-support)). |
 | `save_input_history` | `true` | Keep your inputs across sessions. `/history on` / `off` changes it. |
 | `profile` | none | What models are told about you; set up with `/profile` (see below). |
+| `mcpServers` | none | MCP servers whose tools models can use (see [MCP servers](#mcp-servers)). |
 | `ask_for_profile` | `true` | `false` after you chose "don't ask again" for the profile question at startup. |
 | `history_size` | `1000` | How many inputs the history keeps (1 to 1000000); the oldest go first. |
 
@@ -294,6 +295,7 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/autosave [on\|off]` | Save conversations automatically, or not (saved in the config). |
 | `/instructions [text]` | What models are told to do, for this session only: opens your editor; `show` prints them, `reset` goes back to each model's own (see below). |
 | `/profile` | Set up or change what models are told about you (see below). |
+| `/mcp` | List the MCP servers, their state and tools (see below). |
 | `/history [on\|off\|clear]` | Keep your inputs across sessions, or only for this one; `clear` deletes them (see below). |
 | `/thinking [on\|off]` | Show or hide the thinking of reasoning models (saved in the config). |
 | `/stats [on\|off]` | Show tokens and speed after each answer (saved in the config). |
@@ -364,14 +366,80 @@ It's 16 December, so Christmas Eve is in 8 days.
 |---|---|
 | `get_current_datetime` | Your local date, weekday, time and time zone |
 
-Tools only read information, so they run without asking. A model can use
-tools a few times in a row for one message (at most 5 rounds).
+These built-in tools only read information, so they run without asking.
+A model can use tools a few times in a row for one message (at most 10
+rounds).
 
 Not every model can use tools. If the server rejects them, inputoutput
 says so once and answers without them for the rest of the session. To
 never offer tools to a model, set `"tools": false` for it. With llama.cpp,
 tools need the server to be started with `--jinja`; with vLLM, with
 `--enable-auto-tool-choice` and a `--tool-call-parser`.
+
+### MCP servers
+
+More tools come from [MCP](https://modelcontextprotocol.io) servers: files,
+GitHub, databases, search and many more. Add them to the config under
+`"mcpServers"`, in the same shape Claude Desktop, Cursor and most server
+READMEs use, so their examples can be pasted in:
+
+```jsonc
+"mcpServers": {
+  // A local program, spoken to over stdin/stdout
+  "files": {
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/notes"],
+    "env": {},                              // extra environment variables
+    "allowed_tools": ["read_text_file"]     // these run without asking
+  },
+  // A remote server (Streamable HTTP)
+  "docs": {
+    "url": "https://example.com/mcp",
+    "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}
+  }
+}
+```
+
+| Key | |
+|---|---|
+| `command`, `args`, `env` | A local server: the program (found on `PATH`), its arguments and extra environment variables. A leading `~/` in `command` and `args` is your home folder. |
+| `url`, `headers` | A remote server: its Streamable HTTP address (often ending in `/mcp`) and headers sent with every request. The older SSE transport isn't supported. |
+| `allowed_tools` | Tools that run without asking; `["*"]` allows all of this server's tools. |
+| `disabled` | `true`: don't start it. |
+| `type` | Optional, `stdio` or `http`; written by some apps. |
+
+`${VAR}` (or `${VAR:-default}`) anywhere in these values is replaced by the
+environment variable, so tokens can stay out of the config file.
+
+The servers start in the background when the chat starts; a message sent
+while one is still starting waits for it (Ctrl+C answers without it). Their
+tools go to every model that uses tools, named `<server>__<tool>`. Before a
+tool runs, you see what it wants to do and decide:
+
+```
+[local] ❯ What's on my todo list?
+⚙ files wants to run read_text_file
+  {
+    "path": "/home/alex/notes/todo.md"
+  }
+? Allow it? ›
+❯ Yes
+  Always allow read_text_file (this session)
+  No
+⚙ used read_text_file (files)
+Buy milk, call the dentist.
+```
+
+"No" tells the model that you didn't allow it. Ctrl+C stops the reply.
+Without a terminal (piped input), only the tools in `allowed_tools` are
+offered. One-shot mode (`inputoutput "question"`) doesn't start MCP servers.
+
+`/mcp` lists the servers, whether they are ready, and their tools. If a
+server can't start, you see why once in the chat. What a local server
+writes to stderr goes to a log file (`~/.local/state/inputoutput/mcp/<name>.log`),
+not your terminal. Servers are stopped when you quit. OAuth logins (needed
+by some hosted servers) aren't supported yet; servers that take a token in
+a header work.
 
 ### Instructions
 

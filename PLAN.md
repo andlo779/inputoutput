@@ -235,7 +235,7 @@ the date into the system prompt. Order: the foundation, then the tools.
       `tool_call_id`; servers that send whole calls, no ids or object
       arguments work too). Tools are described like MCP tools (name,
       description, JSON Schema input) in `src/tools.rs`, so MCP can be
-      added later. Agent loop in `Session::send`: up to 5 rounds, the last
+      added later. Agent loop in `Session::send`: up to 5 rounds (10 since MCP), the last
       without tools so the model must answer; the whole turn (tool rounds
       included) is kept, and `/retry`, errors and Ctrl+C undo all of it.
       Read-only tools run without asking (agent-harness convention; tools
@@ -245,10 +245,40 @@ the date into the system prompt. Order: the foundation, then the tools.
       no tools for that model for the session. Per model `"tools": false`.
 - [x] Tool 1, date and time: `get_current_datetime` returns date, weekday,
       time, IANA time zone and UTC offset (via `jiff`).
-- [ ] MCP client: use tools from Model Context Protocol servers (files,
+- [x] MCP client: use tools from Model Context Protocol servers (files,
       GitHub, databases, …) configured in the config, like agent tools do
       (Claude Code, Cursor, Zed). Tools that change things must ask the
-      user before running. Decide the details with the user first.
+      user before running. Decided with the user 2026-12-18:
+      - Transports: stdio (local program) and Streamable HTTP (URL with
+        optional headers). OAuth later.
+      - Config: the standard `"mcpServers": {"name": {...}}` object (as in
+        Claude Desktop / Cursor / server READMEs, pasteable): `command`,
+        `args`, `env` or `url`, `headers`; plus our `allowed_tools`.
+      - Approval: before each call show tool + arguments: Yes / Always for
+        this tool (this session) / No. `allowed_tools` never ask.
+      - Startup: all servers start in the background when the chat
+        starts; tools offered to every model once ready (not to
+        `"tools": false` models). `/mcp` lists servers, status, tools.
+      - Library: `rmcp` (official Rust SDK; same reqwest 0.13).
+      Built 2026-12-18 (`src/mcp.rs`): `Config::mcp_servers` (also
+      `disabled`, `type`; `"sse"` rejected with a hint); `${VAR}` /
+      `${VAR:-x}` expansion everywhere, `~/` in command/args. Started by
+      main (`Mcp::start`, 60 s timeout), stderr to
+      `$XDG_STATE_HOME/inputoutput/mcp/<name>.log`. Tools named
+      `<server>__<tool>` (OpenAI charset, ≤64, hash suffix if changed);
+      `tools/list_changed` re-lists. `Session::send_with` takes a
+      `Toolset` and an approval callback; `Repl::reply` shares the view
+      and output through a RefCell so the prompt (`ask_approval`: "⚙ X
+      wants to run Y", pretty args ≤12 lines, Yes / Always / No) appears
+      mid-reply; Ctrl+C there stops the reply (turn dropped, also when
+      cancelled during a call). Without a terminal only allowed tools are
+      offered. A message waits for starting servers (Ctrl+C skips);
+      failures shown once before the prompt; `/mcp` lists them. Results:
+      text parts joined, images etc. as placeholders, `isError` →
+      "Error: ", cut at 100k characters. Not in one-shot mode. Tested in
+      a real terminal with a local Python stdio server (npx downloads
+      were blocked in the sandbox). Later: OAuth, one-shot, resources /
+      prompts, a wizard.
 - [x] ~~Tool 2, location~~, replaced by the profile below: location alone
       only lets a model guess the user's habits.
 - [x] User profile (the user's design; triggered by "days until
