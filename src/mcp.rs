@@ -40,30 +40,35 @@ const MAX_RESULT_CHARS: usize = 100_000;
 /// The longest tool name OpenAI accepts.
 const MAX_NAME: usize = 64;
 
-/// One entry of `"mcpServers"`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+// Doc comments here become the descriptions in `config.schema.json`.
+
+/// One MCP server: either a local one ("command") or a remote one ("url").
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct ServerConfig {
-    /// A local server: the program to start (found on `PATH`).
+    /// A local server: the program to start (found on PATH), e.g. "npx".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Arguments for "command". ${VAR} and a leading ~/ are expanded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// Extra environment variables for the program.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// A remote server: its Streamable HTTP endpoint.
+    /// A remote server: its Streamable HTTP endpoint (http:// or https://).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// Sent with every request to `url`, e.g. `Authorization`.
+    /// Sent with every request to "url", e.g. "Authorization": "Bearer ${TOKEN}".
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
-    /// `stdio` or `http` (some apps write it; the other keys say it too).
+    /// "stdio" or "http". Optional: "command" or "url" says it already.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("enum" = ["stdio", "http", "streamable-http", "streamableHttp"]))]
     pub kind: Option<String>,
-    /// Tools that run without asking; `"*"`: all of this server's.
+    /// Tools that run without asking; "*" means all of this server's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
-    /// `true`: don't start it.
+    /// true: don't start this server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
 }

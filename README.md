@@ -201,6 +201,23 @@ local servers like Ollama expect.
 If `active_model` is empty or names a model that isn't in the list, the app
 asks which model to use when it starts.
 
+### Checking the config in your editor
+
+Next to the config the app keeps `config.schema.json`, a
+[JSON Schema](https://json-schema.org) of every key, rewritten when an update
+adds keys. A config that starts with
+
+```jsonc
+{
+  "$schema": "./config.schema.json",
+```
+
+is checked while you type in editors that read JSON Schemas (VS Code; Neovim,
+Helix, Zed with the JSON language server): misspelled keys like `"comand"` or
+`"mcpServer"` are underlined, and hovering a key shows what it does. New
+configs have the line already; add it at the top of an older one. The app
+itself still ignores keys it doesn't know.
+
 Changes made by hand are read on the next start. Changes made in the app
 (`/model`, `/add-model`, ...) are saved right away.
 

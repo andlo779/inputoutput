@@ -29,8 +29,12 @@ syntect = { version = "5.3.0", default-features = false, features = ["parsing", 
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "signal", "process"] }
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+# The JSON Schema of the config file (config.schema.json), from its types.
+schemars = "1.2.3"
 
 [dev-dependencies]
+# Checks config.schema.json the way editors do.
+jsonschema = "0.67.0"
 # A small MCP server for the tests.
 rmcp = { version = "3.16.0", default-features = false, features = ["server", "client", "transport-async-rw"] }
 tempfile = "3.27.0"

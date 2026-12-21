@@ -442,6 +442,13 @@ them apart. The plan:
 - The file is written with `0600` permissions because it can hold API keys.
 - An API key can come from the file (`api_key`) or from an environment variable
   (`api_key_env`).
+- JSON Schema for editors: `config.schema.json` is generated from the config
+  types (schemars; the doc comments are the descriptions) and written next to
+  the config at each start when it differs. New configs start with
+  `"$schema": "./config.schema.json"`. Unknown keys are errors in the schema
+  only; the app still ignores them. A copy sits in the repository root; a test
+  keeps it current (`UPDATE_SCHEMA=1 cargo test`) and checks that typos are
+  caught. Possible later: warn about unknown keys at startup too.
 
 ### Schema (default template)
 ```jsonc

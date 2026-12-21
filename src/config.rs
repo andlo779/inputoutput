@@ -13,15 +13,20 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const APP_DIR: &str = "inputoutput";
 pub const JSONC_FILE: &str = "config.jsonc";
 pub const JSON_FILE: &str = "config.json";
+/// The JSON Schema written next to the config, so editors can check it.
+pub const SCHEMA_FILE: &str = "config.schema.json";
 
 /// Default config written on first start.
 pub const DEFAULT_TEMPLATE: &str = r#"{
+  // Lets your editor check this file and explain each key
+  "$schema": "./config.schema.json",
   // Name of the model entry currently in use (must match a "name" below)
   "active_model": "gpt-4o-mini",
   "models": [
@@ -78,47 +83,57 @@ pub const DEFAULT_HISTORY_SIZE: usize = 1000;
 /// keep it within reason.
 const MAX_HISTORY_SIZE: usize = 1_000_000;
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+// Doc comments on the config types are for users: they become the
+// descriptions in `config.schema.json` that editors show.
+
+/// Settings for inputoutput.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, title = "inputoutput config")]
 pub struct Config {
-    /// Name of the active model entry. Empty means "not chosen yet".
+    /// The JSON Schema that lets editors check this file.
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// The "name" of the model in use, from "models". Empty: not chosen yet.
     #[serde(default)]
     pub active_model: String,
+    /// The models you can switch between with /model.
     #[serde(default)]
     pub models: Vec<ModelConfig>,
-    /// Show the thinking of reasoning models; `None` means no.
+    /// Show the thinking of reasoning models. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_thinking: Option<bool>,
-    /// Format Markdown in replies; `None` means yes.
+    /// Format Markdown in replies. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_replies: Option<bool>,
-    /// Show tokens and speed after each answer; `None` means no.
+    /// Show tokens and speed after each answer. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_stats: Option<bool>,
-    /// The editor for `/edit` and Ctrl+O when `$VISUAL` and `$EDITOR`
-    /// aren't set (chosen when first needed), e.g. `nvim`.
+    /// The editor for /edit and Ctrl+O when $VISUAL and $EDITOR aren't
+    /// set, e.g. "nvim" or "code --wait".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<String>,
-    /// Save conversations automatically; `None` means yes.
+    /// Save conversations automatically. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_save: Option<bool>,
     /// Tell the terminal whether a reply is being written, finished or
-    /// failed (OSC 7501); `None` means yes.
+    /// failed (OSC 7501). Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_reports: Option<bool>,
-    /// Keep the input history across sessions; `None` means yes.
+    /// Keep the input history across sessions. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_input_history: Option<bool>,
-    /// How many inputs the history keeps; `None` means 1000.
+    /// How many inputs the history keeps. Default: 1000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = MAX_HISTORY_SIZE))]
     pub history_size: Option<usize>,
-    /// What models are told about the user (`/profile`).
+    /// What models are told about you (/profile).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
-    /// `false`: the user chose "never" for the profile question at startup.
+    /// false: don't ask at startup whether to fill in a profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_for_profile: Option<bool>,
-    /// MCP servers whose tools models can use, by name (the standard
-    /// shape other apps use too).
+    /// MCP servers whose tools models can use, by name (the same shape
+    /// other apps use).
     #[serde(
         rename = "mcpServers",
         default,
@@ -127,29 +142,36 @@ pub struct Config {
     pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One model you can talk to (any OpenAI-compatible API).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct ModelConfig {
-    /// User-facing label, shown in the UI.
+    /// Your label for it, shown in the UI and used by /model.
     pub name: String,
-    /// API base URL, e.g. `https://api.openai.com/v1`.
+    /// API base URL, e.g. "https://api.openai.com/v1".
     pub base_url: String,
-    /// Model ID sent to the API.
+    /// Model ID sent to the API, e.g. "gpt-4o-mini".
     pub model: String,
+    /// The API key itself. "api_key_env" keeps it out of this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// The environment variable that holds the API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    /// Sampling temperature; higher is more random. Default: the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
+    /// What the model is told to do (/instructions changes it for a session).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
-    /// Send the user's profile to this model; `None` means yes.
+    /// Send your profile to this model. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_profile: Option<bool>,
-    /// Offer tools (e.g. the date) to this model; `None` means yes.
+    /// Offer tools (the date, MCP servers' tools) to this model. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<bool>,
-    /// How many tokens the model can take in. `None`: asked from the
+    /// How many tokens the model can take in. Default: asked from the
     /// server, if it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
@@ -167,28 +189,32 @@ impl ModelConfig {
     }
 }
 
-/// What the user tells models about themselves (`/profile`). Every field is
+/// What you tell models about yourself (/profile). Every field is
 /// optional; only what is filled in is sent.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct Profile {
+    /// What models call you.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Language for answers, e.g. "Swedish".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// Units for measurements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<Units>,
     /// Country or region, e.g. "Sweden".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
-    /// Anything else, in the user's words.
+    /// Anything else, in your own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Units {
+    /// Metric (km, kg, °C).
     Metric,
     /// US customary (miles, pounds, °F).
     Us,
@@ -430,12 +456,31 @@ pub fn load_or_create(home: &Path) -> Result<Loaded, ConfigError> {
         create_default(&dir, &path)?;
         true
     };
+    // Before loading, so the editor can help fix a config that doesn't load.
+    write_schema(&dir);
     let config = load(&path)?;
     Ok(Loaded {
         config,
         path,
         created,
     })
+}
+
+/// The JSON Schema of the config file, for editors.
+pub fn schema() -> String {
+    let schema = schemars::schema_for!(Config);
+    serde_json::to_string_pretty(&schema).expect("a schema is plain JSON") + "\n"
+}
+
+/// Keep `config.schema.json` next to the config up to date with this
+/// version. Only a help for editors, so failing is fine (e.g. a read-only
+/// directory).
+fn write_schema(dir: &Path) {
+    let path = dir.join(SCHEMA_FILE);
+    let schema = schema();
+    if fs::read_to_string(&path).ok().as_deref() != Some(schema.as_str()) {
+        let _ = fs::write(&path, schema);
+    }
 }
 
 /// Parse and validate a config file (JSON or JSONC).
@@ -1397,5 +1442,82 @@ mod tests {
         // Still strict JSON (no comments / trailing commas added).
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["active_model"], "x");
+    }
+
+    /// The copy in the repository (for editors that fetch it by URL) must
+    /// match the types. `UPDATE_SCHEMA=1 cargo test` rewrites it.
+    #[test]
+    fn checked_in_schema_is_current() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SCHEMA_FILE);
+        if std::env::var_os("UPDATE_SCHEMA").is_some() {
+            fs::write(&path, schema()).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap_or_default(),
+            schema(),
+            "{SCHEMA_FILE} is out of date: run UPDATE_SCHEMA=1 cargo test"
+        );
+    }
+
+    #[test]
+    fn schema_rejects_unknown_keys_everywhere() {
+        let schema: serde_json::Value = serde_json::from_str(&schema()).unwrap();
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema["properties"]["$schema"].is_object());
+        assert!(schema["properties"]["mcpServers"].is_object());
+        for def in ["ModelConfig", "Profile", "ServerConfig"] {
+            assert_eq!(schema["$defs"][def]["additionalProperties"], false, "{def}");
+        }
+        let server = &schema["$defs"]["ServerConfig"]["properties"];
+        assert!(server["command"].is_object() && server["type"].is_object());
+        assert!(server.get("comand").is_none());
+    }
+
+    #[test]
+    fn the_schema_is_written_next_to_the_config() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join(".config")).unwrap();
+        let loaded = load_or_create(home.path()).unwrap();
+        let written = loaded.path.with_file_name(SCHEMA_FILE);
+        assert_eq!(fs::read_to_string(&written).unwrap(), schema());
+        assert_eq!(
+            loaded.config.schema.as_deref(),
+            Some("./config.schema.json")
+        );
+
+        // An outdated copy is replaced.
+        fs::write(&written, "{}").unwrap();
+        load_or_create(home.path()).unwrap();
+        assert_eq!(fs::read_to_string(&written).unwrap(), schema());
+    }
+
+    /// What an editor does with the schema: typos are flagged, the default
+    /// config passes.
+    #[test]
+    fn the_schema_catches_misspelled_keys() {
+        let schema: serde_json::Value = serde_json::from_str(&schema()).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let check = |text: &str| -> Vec<String> {
+            let config =
+                jsonc_parser::parse_to_serde_value::<serde_json::Value>(text, &Default::default())
+                    .unwrap();
+            validator
+                .iter_errors(&config)
+                .map(|e| e.to_string())
+                .collect()
+        };
+
+        assert_eq!(check(DEFAULT_TEMPLATE), Vec::<String>::new());
+        let errors = check(
+            r#"{ "mcpServer": {}, "mcpServers": { "files": { "comand": "npx" } },
+                 "models": [{ "name": "a", "base_url": "u", "model": "m", "temprature": 1 }] }"#,
+        );
+        assert_eq!(errors.len(), 3, "{errors:#?}");
+        for typo in ["mcpServer", "comand", "temprature"] {
+            assert!(
+                errors.iter().any(|e| e.contains(typo)),
+                "{typo}: {errors:#?}"
+            );
+        }
     }
 }

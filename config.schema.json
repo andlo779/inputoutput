@@ -1,0 +1,327 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "inputoutput config",
+  "description": "Settings for inputoutput.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "The JSON Schema that lets editors check this file.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "active_model": {
+      "description": "The \"name\" of the model in use, from \"models\". Empty: not chosen yet.",
+      "type": "string",
+      "default": ""
+    },
+    "ask_for_profile": {
+      "description": "false: don't ask at startup whether to fill in a profile.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "auto_save": {
+      "description": "Save conversations automatically. Default: true.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "editor": {
+      "description": "The editor for /edit and Ctrl+O when $VISUAL and $EDITOR aren't\nset, e.g. \"nvim\" or \"code --wait\".",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "format_replies": {
+      "description": "Format Markdown in replies. Default: true.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "history_size": {
+      "description": "How many inputs the history keeps. Default: 1000.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "maximum": 1000000,
+      "minimum": 1
+    },
+    "mcpServers": {
+      "description": "MCP servers whose tools models can use, by name (the same shape\nother apps use).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ServerConfig"
+      }
+    },
+    "models": {
+      "description": "The models you can switch between with /model.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ModelConfig"
+      }
+    },
+    "profile": {
+      "description": "What models are told about you (/profile).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Profile"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "save_input_history": {
+      "description": "Keep the input history across sessions. Default: true.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "show_stats": {
+      "description": "Show tokens and speed after each answer. Default: false.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "show_thinking": {
+      "description": "Show the thinking of reasoning models. Default: false.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "status_reports": {
+      "description": "Tell the terminal whether a reply is being written, finished or\nfailed (OSC 7501). Default: true.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ModelConfig": {
+      "description": "One model you can talk to (any OpenAI-compatible API).",
+      "type": "object",
+      "properties": {
+        "api_key": {
+          "description": "The API key itself. \"api_key_env\" keeps it out of this file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api_key_env": {
+          "description": "The environment variable that holds the API key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "base_url": {
+          "description": "API base URL, e.g. \"https://api.openai.com/v1\".",
+          "type": "string"
+        },
+        "context_window": {
+          "description": "How many tokens the model can take in. Default: asked from the\nserver, if it says.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model": {
+          "description": "Model ID sent to the API, e.g. \"gpt-4o-mini\".",
+          "type": "string"
+        },
+        "name": {
+          "description": "Your label for it, shown in the UI and used by /model.",
+          "type": "string"
+        },
+        "share_profile": {
+          "description": "Send your profile to this model. Default: true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "system_prompt": {
+          "description": "What the model is told to do (/instructions changes it for a session).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "temperature": {
+          "description": "Sampling temperature; higher is more random. Default: the server's.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "maximum": 2.0,
+          "minimum": 0.0
+        },
+        "tools": {
+          "description": "Offer tools (the date, MCP servers' tools) to this model. Default: true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "base_url",
+        "model"
+      ]
+    },
+    "Profile": {
+      "description": "What you tell models about yourself (/profile). Every field is\noptional; only what is filled in is sent.",
+      "type": "object",
+      "properties": {
+        "about": {
+          "description": "Anything else, in your own words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "language": {
+          "description": "Language for answers, e.g. \"Swedish\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "What models call you.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "description": "Country or region, e.g. \"Sweden\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "units": {
+          "description": "Units for measurements.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Units"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ServerConfig": {
+      "description": "One MCP server: either a local one (\"command\") or a remote one (\"url\").",
+      "type": "object",
+      "properties": {
+        "allowed_tools": {
+          "description": "Tools that run without asking; \"*\" means all of this server's.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "args": {
+          "description": "Arguments for \"command\". ${VAR} and a leading ~/ are expanded.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "description": "A local server: the program to start (found on PATH), e.g. \"npx\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "disabled": {
+          "description": "true: don't start this server.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Extra environment variables for the program.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "Sent with every request to \"url\", e.g. \"Authorization\": \"Bearer ${TOKEN}\".",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "description": "\"stdio\" or \"http\". Optional: \"command\" or \"url\" says it already.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "stdio",
+            "http",
+            "streamable-http",
+            "streamableHttp"
+          ]
+        },
+        "url": {
+          "description": "A remote server: its Streamable HTTP endpoint (http:// or https://).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Units": {
+      "oneOf": [
+        {
+          "description": "Metric (km, kg, °C).",
+          "type": "string",
+          "const": "metric"
+        },
+        {
+          "description": "US customary (miles, pounds, °F).",
+          "type": "string",
+          "const": "us"
+        },
+        {
+          "description": "UK imperial (miles, stones, °C).",
+          "type": "string",
+          "const": "uk"
+        }
+      ]
+    }
+  }
+}
