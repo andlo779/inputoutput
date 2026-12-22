@@ -6,6 +6,8 @@ All notable changes to inputoutput. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
 ### Added
 
 - Conversations are saved automatically after each reply, one file per
@@ -37,9 +39,30 @@ All notable changes to inputoutput. The format follows
 - Shell completions for bash, zsh and fish: options, model names after
   `-m`, files after `--resume` and paths after `@`. Homebrew installs
   them; `inputoutput --completions SHELL` prints the script.
+- Shell commands: a line starting with `!` runs a command and shows its
+  output, without sending it to the model; `@output` in a message sends
+  the last command's output with it. Commands run in your shell (zsh or
+  bash) with your aliases and functions.
+- Models can run shell commands too, if you turn it on with
+  `"shell": true`. Each command asks first, with a session "Always" for
+  simple commands; `"allowed_commands"` lists the ones that run without
+  asking. They stop after 2 minutes, and Ctrl+C stops them.
+- Tools from MCP servers: add local (stdio) or remote (Streamable HTTP)
+  servers under `"mcpServers"` in the config, in the same shape as Claude
+  Desktop and Cursor. Each tool asks before it runs, unless it's in the
+  server's `allowed_tools`. `/mcp` lists the servers and their tools.
+- `/instructions` changes what models are told to do, for this session
+  only: in your editor, directly (`/instructions Answer in haiku.`),
+  `show` or `reset`.
+- A JSON Schema for the config file (`config.schema.json`, written next
+  to it). Editors that support it underline misspelled keys and explain
+  each one when you hover over it.
 
 ### Changed
 
+- `/help` is shorter and grouped by topic. `/help COMMAND` explains one
+  command, and `/help shortcuts`, `/help files` and `/help shell` cover the
+  rest.
 - `/save` without a file name writes to the conversation's file in the
   conversations folder (the one auto-save uses), instead of a new file
   each time. Files there are now readable only by you.
@@ -151,7 +174,8 @@ First release.
   input history and Tab completion of commands and model names.
 - Binaries for Linux and macOS (x86_64 and ARM) on every release.
 
-[Unreleased]: https://github.com/andlo779/inputoutput/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/andlo779/inputoutput/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/andlo779/inputoutput/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/andlo779/inputoutput/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/andlo779/inputoutput/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/andlo779/inputoutput/compare/v0.2.0...v0.3.0
