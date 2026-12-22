@@ -386,8 +386,21 @@ Suggested order: the rest, as the user likes.
       considered: in-app timers (only while open), OS scheduler +
       desktop notification (only on this computer), own server (too
       much work).
-- [ ] Read-only built-in tools: read a file, list a folder, limited to
-      the current folder. Maybe not needed once MCP exists.
+- [ ] Read-only built-in tools: `read_file`, `list_folder`,
+      `search_files`, limited to the folder the app was started in.
+      Decided 2026-12-22 (user): built-in, not MCP, for local files: that
+      is what Claude Code (Read/Write/Edit/Glob/Grep) and OpenCode
+      (read/write/edit/glob/grep/list) do; MCP stays for external
+      services. Why: the app controls them (stay inside the folder,
+      approval only for writes, diffs, undo), tool descriptions tuned
+      for models (matters for small local ones), compact output (line
+      numbers, long files cut, search results instead of whole files),
+      no setup (no Node/npx, works offline, no extra process). Read-only
+      first, so no approval needed; in `src/tools.rs` next to the date
+      tool, offered when `"tools"` isn't false. Writing maybe later, only
+      with a diff and approval (a chat app, not a coding agent). Open:
+      hidden files and `.gitignore`, binary files, size limits, symlinks
+      out of the folder.
 - [x] ~~`/copy code`~~: already existed (`/copy code` copies the last
       code block).
 - [x] Shell completions for bash, zsh and fish, installed by Homebrew,
