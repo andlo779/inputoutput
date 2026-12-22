@@ -400,10 +400,23 @@ fn suggest_in(
         None => COMMANDS
             .iter()
             .filter(|c| c.name.starts_with(before))
-            .map(|c| suggestion(c.name, Some(c.description), 0, c.takes_model))
+            .map(|c| {
+                // A space after commands whose argument Tab completes.
+                let space = c.takes_model || c.name == "/help";
+                suggestion(c.name, Some(c.description), 0, space)
+            })
             .collect(),
         // Typing the argument: complete model names (which may contain
         // spaces, so the whole rest of the line is the prefix).
+        // `/help TOPIC`: command names and the extra topics.
+        Some(("/help", rest)) => {
+            let typed = rest.trim_start();
+            let start = pos - typed.len();
+            crate::chat::help_topics()
+                .filter(|t| t.starts_with(typed))
+                .map(|t| suggestion(t, None, start, false))
+                .collect()
+        }
         Some((command, rest)) => {
             if !COMMANDS.iter().any(|c| c.name == command && c.takes_model) {
                 return Vec::new();
@@ -644,8 +657,8 @@ mod tests {
         assert_eq!(
             s("/ed"),
             [
-                ("/edit-model".into(), 0, 3, true),
-                ("/edit".into(), 0, 3, false)
+                ("/edit".into(), 0, 3, false),
+                ("/edit-model".into(), 0, 3, true)
             ]
         );
         assert_eq!(s("/cl"), [("/clear".into(), 0, 3, false)]);
@@ -682,6 +695,22 @@ mod tests {
         // Commands without a model argument get nothing.
         assert!(s("/clear ll").is_empty());
         assert!(s("/add-model ll").is_empty());
+    }
+
+    #[test]
+    fn completes_help_topics() {
+        let s = |line: &str| values(suggest(line, line.len(), &names()));
+        assert_eq!(s("/hel"), [("/help".into(), 0, 4, true)]);
+        assert_eq!(
+            s("/help ed"),
+            [
+                ("edit".into(), 6, 8, false),
+                ("edit-model".into(), 6, 8, false)
+            ]
+        );
+        assert_eq!(s("/help sh"), [("shortcuts".into(), 6, 8, false)]);
+        assert!(s("/help k").is_empty());
+        assert_eq!(s("/help ").len(), COMMANDS.len() + 2);
     }
 
     #[test]

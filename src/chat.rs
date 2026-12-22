@@ -744,7 +744,8 @@ pub fn answer_once(
 pub enum Command {
     Exit,
     Clear,
-    Help,
+    /// The overview, or more about one topic.
+    Help(Option<String>),
     AddModel,
     /// Switch the active model; optional name.
     Model(Option<String>),
@@ -799,7 +800,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
     Some(match name {
         "exit" | "quit" => Command::Exit,
         "clear" => Command::Clear,
-        "help" => Command::Help,
+        "help" => Command::Help(arg),
         "add-model" => Command::AddModel,
         "model" => Command::Model(arg),
         "models" => Command::Models,
@@ -823,161 +824,304 @@ pub fn parse_command(line: &str) -> Option<Command> {
     })
 }
 
-/// A slash command for Tab completion.
+/// Where a command is listed in the `/help` overview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Chat,
+    Conversations,
+    Models,
+    Settings,
+    /// Only in the overview's last lines (`/help`, `/exit`).
+    Other,
+}
+
+const GROUPS: [(Group, &str); 4] = [
+    (Group::Chat, "Chat"),
+    (Group::Conversations, "Conversations"),
+    (Group::Models, "Models"),
+    (Group::Settings, "Settings"),
+];
+
+/// A slash command: Tab completion and `/help`.
 pub struct CommandInfo {
     pub name: &'static str,
+    /// Shown next to the name by Tab completion.
     pub description: &'static str,
     /// The command takes a model name as argument.
     pub takes_model: bool,
+    pub group: Group,
+    /// One line in the `/help` overview.
+    pub summary: &'static str,
+    /// `/help NAME`: every form, examples, what is saved.
+    pub details: &'static str,
 }
 
 pub const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
-        name: "/model",
-        description: "switch the model",
-        takes_model: true,
-    },
-    CommandInfo {
-        name: "/models",
-        description: "list the models",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/add-model",
-        description: "add a model connection",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/edit-model",
-        description: "change a model connection",
-        takes_model: true,
-    },
-    CommandInfo {
-        name: "/remove-model",
-        description: "remove a model connection",
-        takes_model: true,
-    },
-    CommandInfo {
         name: "/edit",
         description: "write a message in your editor ($VISUAL / $EDITOR; also Ctrl+O)",
         takes_model: false,
+        group: Group::Chat,
+        summary: "write a message in your editor",
+        details: "  /edit           open your editor with an empty message
+  /edit TEXT      start with TEXT, e.g. /edit Review this:
+
+Ctrl+O does the same with what you typed so far. Save and close the editor,
+and the text is in the input line: Enter sends it, Ctrl+C discards it.
+The editor is $VISUAL, else $EDITOR, else the one saved as \"editor\" in the
+config (asked the first time).",
     },
     CommandInfo {
         name: "/retry",
         description: "send the last message again",
         takes_model: false,
+        group: Group::Chat,
+        summary: "send your last message again",
+        details: "  /retry          send your last message again and replace the answer
+
+It goes to the current model, so /model other and then /retry compares
+two models' answers.",
     },
     CommandInfo {
         name: "/copy",
         description: "copy the last reply (/copy code: its last code block)",
         takes_model: false,
-    },
-    CommandInfo {
-        name: "/save",
-        description: "save the conversation as Markdown (optional file name)",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/load",
-        description: "continue a saved conversation (choose one, or a file name)",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/autosave",
-        description: "save conversations automatically (on/off)",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/instructions",
-        description: "change what models are told to do, this session only (show, reset)",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/profile",
-        description: "what models are told about you (name, language, …)",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/mcp",
-        description: "MCP servers: their state and tools",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/history",
-        description: "input history across sessions (on/off/clear)",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/thinking",
-        description: "show or hide the thinking of reasoning models (on/off)",
-        takes_model: false,
-    },
-    CommandInfo {
-        name: "/format",
-        description: "turn formatting of replies on or off",
-        takes_model: false,
+        group: Group::Chat,
+        summary: "copy the last reply",
+        details: "  /copy           copy the last reply to the clipboard
+  /copy code      copy only its last code block",
     },
     CommandInfo {
         name: "/compact",
         description: "summarise the older conversation (all: everything; or what matters most)",
         takes_model: false,
+        group: Group::Chat,
+        summary: "summarise the older conversation to make room",
+        details: "  /compact        summarise all but your last 2 messages and their answers
+  /compact all    summarise everything, the last answers too
+  /compact FOCUS  tell the model what matters most,
+                  e.g. /compact keep the SQL queries, /compact all keep the end
+
+The summary replaces the messages, so the conversation takes less of the
+model's context. Ctrl+C stops it and nothing changes. For a new topic,
+/clear is usually better.",
     },
     CommandInfo {
-        name: "/stats",
-        description: "show tokens and speed after each answer (on/off)",
+        name: "/instructions",
+        description: "change what models are told to do, this session only (show, reset)",
         takes_model: false,
+        group: Group::Chat,
+        summary: "change what models are told to do, for this session",
+        details: "  /instructions         open your editor with the instructions in use
+  /instructions TEXT    set them directly, e.g. /instructions Be brief.
+  /instructions show    show the instructions in use
+  /instructions reset   go back to each model's own instructions
+
+They replace every model's own instructions (\"system_prompt\" in the
+config) until you quit, also after /model and /clear. They aren't saved.",
     },
     CommandInfo {
         name: "/clear",
         description: "start a new conversation",
         takes_model: false,
+        group: Group::Chat,
+        summary: "start a new conversation",
+        details: "  /clear          start a new conversation
+
+The model forgets everything said so far. The old conversation stays saved
+(if auto-save is on) and /load brings it back.",
+    },
+    CommandInfo {
+        name: "/save",
+        description: "save the conversation as Markdown (optional file name)",
+        takes_model: false,
+        group: Group::Conversations,
+        summary: "save the conversation as Markdown",
+        details: "  /save           save to the conversations folder (the auto-save file)
+  /save FILE      save to FILE, e.g. /save notes.md or /save ~/Documents/
+                  (a folder gets a generated file name)
+
+An existing file is never replaced without asking. Attached files and the
+thinking of reasoning models aren't saved.",
+    },
+    CommandInfo {
+        name: "/load",
+        description: "continue a saved conversation (choose one, or a file name)",
+        takes_model: false,
+        group: Group::Conversations,
+        summary: "continue a saved conversation",
+        details: "  /load           choose from your saved conversations, the latest first
+  /load FILE      load a file: a path, or a name from the conversations
+                  folder (.md can be left out)
+
+It replaces the current conversation and goes to the active model with your
+next message. Files attached with @ aren't saved, so attach them again.
+Also from the shell: inputoutput -c (the last one), --resume FILE.",
+    },
+    CommandInfo {
+        name: "/autosave",
+        description: "save conversations automatically (on/off)",
+        takes_model: false,
+        group: Group::Conversations,
+        summary: "save conversations automatically, or not",
+        details: "  /autosave       show whether it is on
+  /autosave on    save each conversation after every reply (the default)
+  /autosave off   keep conversations in memory until you /save them
+
+Saved in the config (\"auto_save\"). The files are in
+~/.local/share/inputoutput/conversations/.",
+    },
+    CommandInfo {
+        name: "/model",
+        description: "switch the model",
+        takes_model: true,
+        group: Group::Models,
+        summary: "switch the model",
+        details: "  /model          choose the model from a list (also Ctrl+X)
+  /model NAME     switch to NAME, e.g. /model local (Tab completes names)
+
+The conversation continues with the new model. The choice is saved in the
+config (\"active_model\").",
+    },
+    CommandInfo {
+        name: "/models",
+        description: "list the models",
+        takes_model: false,
+        group: Group::Models,
+        summary: "list the models",
+        details: "  /models         list the models; * marks the one in use",
+    },
+    CommandInfo {
+        name: "/add-model",
+        description: "add a model connection",
+        takes_model: false,
+        group: Group::Models,
+        summary: "add a model",
+        details: "  /add-model      add a model: asks for its name, the server's URL, the
+                  API key and the model ID (picked from the server's list)
+
+Saved in the config (\"models\"). Ctrl+C cancels.",
+    },
+    CommandInfo {
+        name: "/edit-model",
+        description: "change a model connection",
+        takes_model: true,
+        group: Group::Models,
+        summary: "change a model",
+        details: "  /edit-model        choose a model to change
+  /edit-model NAME   change NAME: the same questions as /add-model, with
+                     its current answers; also whether it gets your profile
+
+Saved in the config. Ctrl+C cancels.",
+    },
+    CommandInfo {
+        name: "/remove-model",
+        description: "remove a model connection",
+        takes_model: true,
+        group: Group::Models,
+        summary: "remove a model",
+        details: "  /remove-model        choose a model to remove
+  /remove-model NAME   remove NAME (asks first)",
+    },
+    CommandInfo {
+        name: "/mcp",
+        description: "MCP servers: their state and tools",
+        takes_model: false,
+        group: Group::Models,
+        summary: "the MCP servers, their state and tools",
+        details: "  /mcp            list the MCP servers, their state and tools
+
+Servers are set up under \"mcpServers\" in the config and start with the
+app (restart after changes). A tool asks before it runs: Yes, Always (for
+this session) or No. Tools in a server's \"allowed_tools\" never ask.",
+    },
+    CommandInfo {
+        name: "/profile",
+        description: "what models are told about you (name, language, …)",
+        takes_model: false,
+        group: Group::Settings,
+        summary: "what models are told about you",
+        details: "  /profile        set up or change your profile: name, language, region,
+                  units and anything else (every question can stay empty)
+
+Saved in the config (\"profile\") and sent with every conversation. To keep
+it from a model, answer no to \"Share your profile\" in /edit-model.",
+    },
+    CommandInfo {
+        name: "/thinking",
+        description: "show or hide the thinking of reasoning models (on/off)",
+        takes_model: false,
+        group: Group::Settings,
+        summary: "show or hide the thinking of reasoning models",
+        details: "  /thinking       show whether it is shown
+  /thinking on    show the thinking of reasoning models, dimmed
+  /thinking off   hide it (the default)
+
+Saved in the config (\"show_thinking\").",
+    },
+    CommandInfo {
+        name: "/format",
+        description: "turn formatting of replies on or off",
+        takes_model: false,
+        group: Group::Settings,
+        summary: "format replies (Markdown), or not",
+        details: "  /format         show whether it is on
+  /format on      format Markdown in replies: headings, lists, code (default)
+  /format off     show replies as the model wrote them
+
+Saved in the config (\"format_replies\").",
+    },
+    CommandInfo {
+        name: "/stats",
+        description: "show tokens and speed after each answer (on/off)",
+        takes_model: false,
+        group: Group::Settings,
+        summary: "show tokens and speed after each answer",
+        details: "  /stats          show whether it is on
+  /stats on       add a dimmed line after each answer:
+                  452 tokens · 7.5 s · 60 tok/s · first token after 0.4 s
+  /stats off      no such line (the default)
+
+Saved in the config (\"show_stats\").",
+    },
+    CommandInfo {
+        name: "/history",
+        description: "input history across sessions (on/off/clear)",
+        takes_model: false,
+        group: Group::Settings,
+        summary: "keep your inputs across sessions, or not",
+        details: "  /history        show whether it is on and where the file is
+  /history on     keep your inputs after you quit (the default)
+  /history off    keep them for this session only
+  /history clear  delete the stored inputs
+
+Up recalls earlier inputs, Ctrl+R searches them. Saved in the config
+(\"save_input_history\"; \"history_size\" sets how many, default 1000).",
     },
     CommandInfo {
         name: "/help",
         description: "show commands and keys",
         takes_model: false,
+        group: Group::Other,
+        summary: "show this help",
+        details: "  /help             the commands, by group
+  /help COMMAND     more about a command, e.g. /help model
+  /help shortcuts   the keyboard shortcuts
+  /help files       sending files with @",
     },
     CommandInfo {
         name: "/exit",
         description: "quit",
         takes_model: false,
+        group: Group::Other,
+        summary: "quit",
+        details: "  /exit           quit (also /quit, or Ctrl+D on an empty line)",
     },
 ];
 
-pub const HELP: &str = "\
-Commands:
-  /model [name]         switch the model (the conversation continues)
-  /models               list the models
-  /edit [text]          write a message in your editor (also Ctrl+O)
-  /retry                send the last message again (to the current model)
-  /copy [code]          copy the last reply (or its last code block)
-  /save [file]          save the conversation as Markdown
-  /load [file]          continue a saved conversation (choose, or a file)
-  /autosave [on|off]    save conversations automatically
-  /instructions         change what models are told to do (this session only;
-                        opens your editor with the instructions in use)
-  /instructions show    show the instructions in use
-  /instructions reset   go back to each model's own instructions
-  /instructions TEXT    set them directly, e.g. /instructions Be brief.
-  /profile              what models are told about you (name, language, …)
-  /mcp                  MCP servers: their state and tools
-  /history [on|off|clear]  keep inputs across sessions, or delete them
-  /thinking [on|off]    show or hide the thinking of reasoning models
-  /format [on|off]      turn formatting of replies (Markdown) on or off
-  /stats [on|off]       show tokens and speed after each answer
-  /add-model            add a model connection (wizard)
-  /edit-model [name]    change a model connection
-  /remove-model [name]  remove a model connection
-  /compact [all] [focus]  summarise the older conversation (all: everything)
-  /clear                start a new conversation
-  /help                 show this help
-  /exit                 quit (or press Ctrl+D)
-
-Files:
-  @path                 send a file with the message, e.g. explain @src/main.rs
-                        (quotes for spaces: @\"my notes.txt\"; Tab completes)
-
-Keys:
+/// `/help shortcuts`.
+pub const SHORTCUTS_HELP: &str = "\
+Keyboard shortcuts:
   Enter                 send
   Shift+Enter           new line (terminals with the kitty keyboard protocol)
   Alt+Enter, Ctrl+J     new line (every terminal)
@@ -987,7 +1131,64 @@ Keys:
   Tab                   complete commands, model names and @paths
   Up / Down             move between lines, recall earlier inputs
   Ctrl+R                search earlier inputs
-  Ctrl+C                stop the current reply / clear the input / cancel a wizard";
+  Ctrl+C                stop the reply / clear the input / cancel a wizard
+  Ctrl+D                quit (on an empty line)";
+
+/// `/help files`.
+pub const FILES_HELP: &str = "\
+Files:
+  @path           send a file with the message, e.g. explain @src/main.rs
+  @\"my notes.txt\" quotes for spaces; Tab completes paths
+
+Text files go in as text; PNG, JPEG, GIF and WebP pictures go to models
+that can see. Attached files are sent again with every later message, as
+they are part of the conversation.";
+
+/// `/help`: the commands by group, one line each.
+pub fn help_overview() -> String {
+    let mut text = String::new();
+    for (group, title) in GROUPS {
+        text.push_str(title);
+        text.push('\n');
+        for c in COMMANDS.iter().filter(|c| c.group == group) {
+            text.push_str(&format!("  {:<15} {}\n", c.name, c.summary));
+        }
+    }
+    text.push_str(
+        "\n@path sends a file with the message. /exit or Ctrl+D quits.\n\
+         More: /help COMMAND (e.g. /help model), /help shortcuts, /help files",
+    );
+    text
+}
+
+/// `/help TOPIC`: a command (with or without `/`), `shortcuts` (also `keys`) or `files`.
+pub fn help_topic(topic: &str) -> Option<String> {
+    let topic = topic.trim().trim_start_matches('/').to_lowercase();
+    match topic.as_str() {
+        "shortcuts" | "shortcut" | "keys" | "key" | "keyboard" => {
+            return Some(SHORTCUTS_HELP.to_string());
+        }
+        "files" | "file" | "@" => return Some(FILES_HELP.to_string()),
+        _ => {}
+    }
+    let name = match topic.as_str() {
+        "quit" => "exit",
+        other => other,
+    };
+    COMMANDS
+        .iter()
+        .find(|c| &c.name[1..] == name)
+        .map(|c| format!("{}: {}\n{}", c.name, c.summary, c.details))
+}
+
+/// What `/help TOPIC` completes: command names without `/`, and the
+/// extra topics.
+pub fn help_topics() -> impl Iterator<Item = &'static str> {
+    COMMANDS
+        .iter()
+        .map(|c| &c.name[1..])
+        .chain(["shortcuts", "files"])
+}
 
 /// An on/off setting with a command, saved in the config.
 struct Toggle {
@@ -1239,7 +1440,11 @@ impl Repl<'_> {
                     session.clear();
                     writeln!(out, "Conversation cleared.")?;
                 }
-                Some(Command::Help) => writeln!(out, "{HELP}")?,
+                Some(Command::Help(None)) => writeln!(out, "{}\n", help_overview())?,
+                Some(Command::Help(Some(topic))) => match help_topic(&topic) {
+                    Some(text) => writeln!(out, "{text}\n")?,
+                    None => writeln!(out, "No help for \"{topic}\". /help lists the commands.\n")?,
+                },
                 Some(Command::AddModel) => self.wizard(&mut out, Self::add_model, None)?,
                 Some(Command::Model(name)) => self.wizard(&mut out, Self::choose_model, name)?,
                 Some(Command::Models) => self.list_models(&mut out)?,
@@ -3883,11 +4088,53 @@ mod tests {
     }
 
     #[test]
+    fn help_overview_is_short_and_lists_every_command() {
+        let help = help_overview();
+        assert!(help.lines().count() <= 30, "{help}");
+        for line in help.lines() {
+            assert!(line.chars().count() <= 80, "too long: {line}");
+        }
+        for c in COMMANDS.iter().filter(|c| c.group != Group::Other) {
+            assert!(help.contains(&format!("  {} ", c.name)), "{}", c.name);
+        }
+        assert!(help.contains("/help shortcuts"));
+    }
+
+    #[test]
+    fn help_tells_more_about_each_command() {
+        for c in COMMANDS {
+            let text = help_topic(&c.name[1..]).unwrap();
+            assert!(text.starts_with(&format!("{}: ", c.name)), "{text}");
+            // Every form starts with the command itself.
+            assert!(text.contains(&format!("\n  {}", c.name)), "{text}");
+            for line in text.lines() {
+                assert!(line.chars().count() <= 80, "too long: {line}");
+            }
+        }
+        assert_eq!(help_topic("/model"), help_topic("model"));
+        assert_eq!(help_topic(" Model "), help_topic("model"));
+        assert_eq!(help_topic("quit"), help_topic("exit"));
+        for line in SHORTCUTS_HELP.lines().chain(FILES_HELP.lines()) {
+            assert!(line.chars().count() <= 80, "too long: {line}");
+        }
+        assert!(help_topic("shortcuts").unwrap().contains("Ctrl+R"));
+        // The old name and similar words still work.
+        assert_eq!(help_topic("keys"), help_topic("shortcuts"));
+        assert_eq!(help_topic("keyboard"), help_topic("shortcuts"));
+        assert!(help_topic("files").unwrap().contains("@path"));
+        assert_eq!(help_topic("nonsense"), None);
+    }
+
+    #[test]
     fn parses_commands() {
         assert_eq!(parse_command("/exit"), Some(Command::Exit));
         assert_eq!(parse_command("  /quit  "), Some(Command::Exit));
         assert_eq!(parse_command("/clear"), Some(Command::Clear));
-        assert_eq!(parse_command("/help me"), Some(Command::Help));
+        assert_eq!(parse_command("/help"), Some(Command::Help(None)));
+        assert_eq!(
+            parse_command("/help model"),
+            Some(Command::Help(Some("model".into())))
+        );
         assert_eq!(
             parse_command("/nope"),
             Some(Command::Unknown("/nope".into()))
@@ -4084,7 +4331,10 @@ mod tests {
             .unwrap();
         let out = String::from_utf8(out).unwrap();
         let p = "[mock] ❯ ";
-        assert_eq!(out, format!("{p}Hel\n[reply stopped]\n\n{p}{HELP}\n{p}\n"));
+        assert_eq!(
+            out,
+            format!("{p}Hel\n[reply stopped]\n\n{p}{}\n\n{p}\n", help_overview())
+        );
     }
 
     #[test]

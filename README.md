@@ -322,10 +322,10 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/remove-model [name]` | Remove a model. |
 | `/compact [all] [focus]` | Replace all but the last 2 exchanges (`all`: everything) by a summary, to make room (see below). |
 | `/clear` | Start a new conversation. |
-| `/help` | Show commands and keys. |
+| `/help [topic]` | List the commands by group. `/help COMMAND` tells more about one (every form, examples, what is saved), e.g. `/help compact`; `/help shortcuts` lists the keyboard shortcuts, `/help files` explains `@`. Tab completes the topics. |
 | `/exit` | Quit (Ctrl+D also works). |
 
-### Keys
+### Keyboard shortcuts
 
 | Key | |
 |---|---|
@@ -750,7 +750,7 @@ what the terminal supports:
   `rex.match.under` lets Rex resume only files in the conversations
   folder. Change the path if you set `XDG_DATA_HOME`.
 - **Shift+Enter** and **`/copy`** need terminal features described under
-  [Keys](#keys) and [Copying replies](#copying-replies).
+  [Keyboard shortcuts](#keyboard-shortcuts) and [Copying replies](#copying-replies).
 
 ## Troubleshooting
 
