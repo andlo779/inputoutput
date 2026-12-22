@@ -372,6 +372,20 @@ Suggested order: the rest, as the user likes.
       in the message: error + hint (switch, `/retry`), no resend; a new
       image always tries again. Other API errors after sending images: a
       general hint.
+- [ ] Reminders via an existing service over MCP (user, 2026-12-22):
+      connect the MCP server of a reminders/calendar service the user
+      already has (e.g. Google Calendar, Todoist, Apple Reminders,
+      Home Assistant), so the model creates reminders there and the
+      service's own app reminds on every device, phone included. No own
+      server. Steps: pick a service, find a maintained MCP server for it,
+      test create / list / delete with approval; then write a README
+      example. Cloud services mostly need OAuth for remote servers (not
+      built yet): until then, local servers with an API token. Privacy:
+      reminder texts go to the service (and to the model if it is a cloud
+      one), so private reminders only, no company data. Alternatives
+      considered: in-app timers (only while open), OS scheduler +
+      desktop notification (only on this computer), own server (too
+      much work).
 - [ ] Read-only built-in tools: read a file, list a folder, limited to
       the current folder. Maybe not needed once MCP exists.
 - [x] ~~`/copy code`~~: already existed (`/copy code` copies the last
