@@ -515,8 +515,18 @@ An entry allows commands that start with it, word by word: `"ls"` allows
 parentheses or backticks always asks, even if it starts like an allowed
 one, so `git status; rm -rf ~` can't slip through.
 
-Commands run with `sh -c` in the folder you started the app in. They get
-no input (nothing can wait for a key or a password), stderr comes with the
+Commands run in your shell (`$SHELL`) with your aliases, functions and
+`PATH`, in the folder you started the app in, so `!ll` works if `ll` is
+an alias of yours. Like Claude Code, inputoutput starts your shell once,
+when the first command runs, and saves what its startup files (`~/.zshrc`,
+`~/.bashrc`) set up to a private temporary file, removed when you quit;
+each command loads that file first, so it starts quickly. This works for
+zsh and bash; with another shell, or if your startup files fail or take
+longer than 10 seconds, commands run with plain `sh` and the app says so
+once. An allowed command (`allowed_commands`) runs whatever it means in
+your shell: if `ls` is an alias of yours, the alias runs.
+
+Commands get no input (nothing can wait for a key or a password), stderr comes with the
 output, and pagers are turned off. A model's command stops after 2 minutes,
 and Ctrl+C stops it at once, with everything it started. The model gets
 at most 30,000 characters of output: the start and the end. Without a

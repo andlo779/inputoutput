@@ -394,7 +394,13 @@ Suggested order: the rest, as the user likes.
       user's `!command` (output shown live; not sent unless the user
       writes `@output` in a message, which attaches the last command's
       output like a file: user, 2026-12-22, sending by default was too
-      much). `src/shell.rs`: `sh -c` in
+      much). User's shell (2026-12-22): like Claude Code, `$SHELL` (zsh
+      or bash) runs once interactively on first use (10 s limit) and
+      writes a snapshot (unalias first, functions, aliases, options,
+      PATH) to a 0600 temp file, removed on quit; commands run as
+      `zsh -c 'source "$1"; eval "$2"' shell FILE COMMAND` (bash also
+      `shopt -s expand_aliases`); other shells or a failed snapshot:
+      plain `sh`, with a note once. `src/shell.rs`: in
       the start folder, stdin closed, `exec 2>&1`, no pager/password
       prompts, own process group killed on Ctrl+C / 2 min timeout (via
       `kill -KILL -PGID`, no unsafe), output for the model ≤ 30k chars

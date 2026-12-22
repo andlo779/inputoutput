@@ -276,7 +276,7 @@ fn chat(loaded: &config::Loaded, start: cli::Start) -> anyhow::Result<()> {
         // Local servers' messages go to a log each, not the terminal.
         mcp: mcp::Mcp::start(&rt, &config.mcp_servers, xdg::mcp_log_dir().as_deref()),
         // Commands run in the folder the app was started in.
-        shell: shell::Shell::default(),
+        shell: shell::Shell::from_env(),
     };
     if terminal {
         let file = loaded

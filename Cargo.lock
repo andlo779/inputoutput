@@ -980,6 +980,7 @@ dependencies = [
  "jiff",
  "jsonc-parser",
  "jsonschema",
+ "libc",
  "reedline",
  "reqwest",
  "rmcp",

@@ -653,13 +653,10 @@ async fn shell_call(
                 .to_string(),
         };
     }
-    let ran = shell::run(
-        &command,
-        &access.shell.dir,
-        Some(shell::TOOL_TIMEOUT),
-        |_| {},
-    )
-    .await;
+    let ran = access
+        .shell
+        .run(&command, Some(shell::TOOL_TIMEOUT), |_| {})
+        .await;
     tools::Outcome {
         label: format!("ran {shown} ({})", ran.ending()),
         result: ran.result(),
@@ -1281,9 +1278,11 @@ Shell commands:
 Models can run commands too, with \"shell\": true in the config. Each
 command is shown first: Yes, Always allow (this session) or No. Commands
 starting with an entry in \"allowed_commands\" (e.g. \"git status\") run
-without asking, unless they contain ; & | $ < > or backticks. Commands run
-in the folder you started the app in, get no input and stop after 2
-minutes.";
+without asking, unless they contain ; & | $ < > or backticks.
+
+Commands run in your shell (zsh or bash) with your aliases and functions,
+in the folder you started the app in. They get no input; the model's stop
+after 2 minutes.";
 
 /// `/help`: the commands by group, one line each.
 pub fn help_overview() -> String {
@@ -1547,6 +1546,10 @@ impl Repl<'_> {
             // E.g. after the first auto-save, /load or /clear.
             self.report_resume(session.file.as_deref(), &mut out)?;
             self.report_mcp_failures(&mut out)?;
+            if let Some(notice) = self.shell.take_notice() {
+                let dim = console::Style::new().dim().force_styling(self.color);
+                writeln!(out, "{}\n", dim.apply_to(notice))?;
+            }
             input.set_model_names(&names(&self.config));
             // How full the context is, in a terminal (piped output stays
             // as it is).
@@ -1701,7 +1704,7 @@ impl Repl<'_> {
         self.interrupts.capture();
         let interrupts = &mut self.interrupts;
         let ran = self.rt.block_on(async {
-            let run = shell::run(command, &self.shell.dir, None, |text| {
+            let run = self.shell.run(command, None, |text| {
                 if write_err.is_none() && !text.is_empty() {
                     ends_with_newline = text.ends_with('\n');
                     write_err = write!(out, "{text}").and_then(|()| out.flush()).err();

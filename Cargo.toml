@@ -15,6 +15,8 @@ dirs = "7.0.0"
 # Local date and time with the time zone (std has none).
 jiff = "1.1.1"
 jsonc-parser = { version = "0.34.2", features = ["serde", "cst"] }
+# setsid(): shell commands run without the app's terminal.
+libc = "0.2.191"
 reedline = "0.53.0"
 # Model Context Protocol client (official SDK): local servers over stdio,
 # remote ones over Streamable HTTP (same reqwest as ours).
