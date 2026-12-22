@@ -38,17 +38,41 @@ pub enum Kind {
     },
     /// The format's name, e.g. `PNG`.
     Image(&'static str),
+    /// The output of the last `!command` (`@output`).
+    Output {
+        command: String,
+        lines: usize,
+    },
 }
+
+/// The output of the user's last `!command`, for `@output`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub command: String,
+    /// How it ended, e.g. "exit 0".
+    pub ending: String,
+    /// The output, as the model gets it.
+    pub text: String,
+}
+
+/// The mention for the last command's output.
+pub const OUTPUT_MENTION: &str = "output";
 
 impl Attached {
     /// e.g. `src/main.rs (120 lines, 3.4 KB)`, `cat.png (PNG image, 1.2 MB)`
     pub fn summary(&self) -> String {
-        let what = match self.kind {
-            Kind::Text { lines: 1 } => "1 line".to_string(),
-            Kind::Text { lines } => format!("{lines} lines"),
-            Kind::Image(format) => format!("{format} image"),
+        let lines = |n: usize| match n {
+            1 => "1 line".to_string(),
+            n => format!("{n} lines"),
         };
-        format!("{} ({what}, {})", self.path, size(self.bytes as u64))
+        let size = size(self.bytes as u64);
+        match &self.kind {
+            Kind::Text { lines: n } => format!("{} ({}, {size})", self.path, lines(*n)),
+            Kind::Image(format) => format!("{} ({format} image, {size})", self.path),
+            Kind::Output { command, lines: n } => {
+                format!("output of {command} ({}, {size})", lines(*n))
+            }
+        }
     }
 }
 
@@ -64,16 +88,52 @@ pub struct Expanded {
 
 /// The message with the mentioned files added, and the files.
 /// `base` is the folder relative paths start from; `home` replaces `~`.
-/// `Err` explains why a file can't be attached.
-pub fn expand(text: &str, base: &Path, home: Option<&Path>) -> Result<Expanded, String> {
+/// `@output` is `output`, the last command's output, if there is one
+/// (`@./output` is a file). `Err` explains why a file can't be attached.
+pub fn expand(
+    text: &str,
+    base: &Path,
+    home: Option<&Path>,
+    output: Option<&CommandOutput>,
+) -> Result<Expanded, String> {
     let mut out = Expanded {
         text: text.to_string(),
         ..Expanded::default()
     };
     let mut seen: Vec<PathBuf> = Vec::new();
+    let mut output_added = false;
     for mention in mentions(text) {
         let mention = mention?;
-        let (written, path) = resolve(&mention, base, home)?;
+        let means_output = !mention.quoted
+            && mention.path.trim_end_matches(TRAILING_PUNCTUATION) == OUTPUT_MENTION;
+        if let (true, Some(output)) = (means_output, output) {
+            if !output_added {
+                output_added = true;
+                out.text.push_str(&format!(
+                    "\n\nOutput of `{}` ({}):\n{}",
+                    output.command,
+                    output.ending,
+                    fenced(&output.text)
+                ));
+                out.files.push(Attached {
+                    path: format!("@{OUTPUT_MENTION}"),
+                    bytes: output.text.len(),
+                    kind: Kind::Output {
+                        command: output.command.clone(),
+                        lines: output.text.lines().count(),
+                    },
+                });
+            }
+            continue;
+        }
+        let (written, path) = match resolve(&mention, base, home) {
+            Err(_) if means_output => {
+                return Err(format!(
+                    "@{OUTPUT_MENTION}: no command output yet (run one first, e.g. !git status)"
+                ));
+            }
+            resolved => resolved?,
+        };
         let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if seen.contains(&key) {
             continue;
@@ -172,6 +232,9 @@ fn skip(
     }
 }
 
+/// Punctuation that can follow a mention: `@main.rs,`.
+const TRAILING_PUNCTUATION: [char; 9] = ['.', ',', ';', ':', '!', '?', ')', '\'', '"'];
+
 /// The file a mention points to, and the path as it is shown. Punctuation
 /// after an unquoted path (`@main.rs,`) is dropped if the file exists
 /// without it.
@@ -182,7 +245,7 @@ fn resolve(m: &Mention, base: &Path, home: Option<&Path>) -> Result<(String, Pat
         if path.exists() {
             return Ok((written.to_string(), path));
         }
-        let shorter = written.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
+        let shorter = written.trim_end_matches(TRAILING_PUNCTUATION);
         if m.quoted || shorter == written || shorter.is_empty() {
             return Err(format!("@{}: no such file", m.path));
         }
@@ -271,6 +334,17 @@ fn other_image(path: &Path) -> bool {
         ["heic", "heif", "avif", "bmp", "tif", "tiff", "ico", "jxl"]
             .contains(&e.to_ascii_lowercase().as_str())
     })
+}
+
+/// `content` in a Markdown code fence longer than any backtick run in it.
+pub fn fenced(content: &str) -> String {
+    let fence = "`".repeat(longest_backtick_run(content).max(2) + 1);
+    let newline = if content.is_empty() || content.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    format!("{fence}\n{content}{newline}{fence}")
 }
 
 fn longest_backtick_run(text: &str) -> usize {
@@ -385,8 +459,13 @@ mod tests {
     #[test]
     fn adds_files_below_the_text() {
         let dir = setup();
-        let Expanded { text, files, .. } =
-            expand("look at @src/a.rs, and @\"my notes.txt\"", dir.path(), None).unwrap();
+        let Expanded { text, files, .. } = expand(
+            "look at @src/a.rs, and @\"my notes.txt\"",
+            dir.path(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             text,
             "look at @src/a.rs, and @\"my notes.txt\"\n\n\
@@ -398,9 +477,47 @@ mod tests {
     }
 
     #[test]
+    fn output_is_the_last_commands_output() {
+        let dir = setup();
+        let output = CommandOutput {
+            command: "git status --short".into(),
+            ending: "exit 0".into(),
+            text: "M src/a.rs\n".into(),
+        };
+        let Expanded { text, files, .. } = expand(
+            "explain @output? and @output",
+            dir.path(),
+            None,
+            Some(&output),
+        )
+        .unwrap();
+        // Once, like a file mentioned twice.
+        assert_eq!(
+            text,
+            "explain @output? and @output\n\nOutput of `git status --short` (exit 0):\n```\nM src/a.rs\n```"
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].summary(),
+            "output of git status --short (1 line, 11 bytes)"
+        );
+
+        // No command run yet.
+        let err = expand("see @output", dir.path(), None, None).unwrap_err();
+        assert!(err.contains("no command output yet"), "{err}");
+        // A file named "output": @./output, or @output without a command.
+        std::fs::write(dir.path().join("output"), "a file\n").unwrap();
+        let Expanded { text, .. } = expand("@output", dir.path(), None, None).unwrap();
+        assert!(text.ends_with("a file\n```"), "{text}");
+        let Expanded { text, .. } = expand("@./output", dir.path(), None, Some(&output)).unwrap();
+        assert!(text.ends_with("a file\n```"), "{text}");
+    }
+
+    #[test]
     fn text_without_mentions_is_unchanged() {
         let dir = setup();
-        let Expanded { text, files, .. } = expand("mail me at a@b.com", dir.path(), None).unwrap();
+        let Expanded { text, files, .. } =
+            expand("mail me at a@b.com", dir.path(), None, None).unwrap();
         assert_eq!(text, "mail me at a@b.com");
         assert!(files.is_empty());
     }
@@ -408,7 +525,7 @@ mod tests {
     #[test]
     fn fence_is_longer_than_backticks_in_the_file() {
         let dir = setup();
-        let Expanded { text, .. } = expand("@ticks.md", dir.path(), None).unwrap();
+        let Expanded { text, .. } = expand("@ticks.md", dir.path(), None, None).unwrap();
         assert!(text.ends_with("````\n```\ncode\n```\n````"), "{text}");
     }
 
@@ -416,7 +533,7 @@ mod tests {
     fn same_file_twice_is_added_once() {
         let dir = setup();
         let Expanded { text, files, .. } =
-            expand("@src/a.rs @./src/a.rs", dir.path(), None).unwrap();
+            expand("@src/a.rs @./src/a.rs", dir.path(), None, None).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(text.matches("File:").count(), 1);
     }
@@ -426,14 +543,14 @@ mod tests {
         let dir = setup();
         let elsewhere = tempfile::TempDir::new().unwrap();
         let Expanded { files, .. } =
-            expand("@~/src/a.rs", elsewhere.path(), Some(dir.path())).unwrap();
+            expand("@~/src/a.rs", elsewhere.path(), Some(dir.path()), None).unwrap();
         assert_eq!(files[0].path, "~/src/a.rs");
     }
 
     #[test]
     fn explains_files_that_cant_be_attached() {
         let dir = setup();
-        let err = |text: &str| expand(text, dir.path(), None).unwrap_err();
+        let err = |text: &str| expand(text, dir.path(), None, None).unwrap_err();
         assert_eq!(err("see @nope.rs"), "@nope.rs: no such file");
         assert_eq!(err("@src"), "@src is a folder, not a file");
         assert_eq!(err("@bin"), "@bin is not a text file");
@@ -461,6 +578,7 @@ mod tests {
         } = expand(
             "what is in @cat.png and @photo? see @src/a.rs",
             dir.path(),
+            None,
             None,
         )
         .unwrap();
@@ -496,7 +614,7 @@ mod tests {
     #[test]
     fn explains_images_that_cant_be_sent() {
         let dir = setup();
-        let err = |text: &str| expand(text, dir.path(), None).unwrap_err();
+        let err = |text: &str| expand(text, dir.path(), None, None).unwrap_err();
         fs::write(dir.path().join("IMG_1.HEIC"), b"\0\0\0\x18ftypheic").unwrap();
         assert_eq!(
             err("@IMG_1.HEIC"),
@@ -507,7 +625,10 @@ mod tests {
         big.resize(2_000_000, 0);
         fs::write(dir.path().join("big.png"), &big).unwrap();
         assert_eq!(
-            expand("@big.png", dir.path(), None).unwrap().images.len(),
+            expand("@big.png", dir.path(), None, None)
+                .unwrap()
+                .images
+                .len(),
             1
         );
         let huge = fs::File::create(dir.path().join("huge.png")).unwrap();

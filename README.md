@@ -192,6 +192,8 @@ These settings sit next to `active_model` instead of in a model entry:
 | `save_input_history` | `true` | Keep your inputs across sessions. `/history on` / `off` changes it. |
 | `profile` | none | What models are told about you; set up with `/profile` (see below). |
 | `mcpServers` | none | MCP servers whose tools models can use (see [MCP servers](#mcp-servers)). |
+| `shell` | `false` | Let models run shell commands, each after asking (see [Shell commands](#shell-commands)). |
+| `allowed_commands` | none | Commands models may run without asking, e.g. `["git status", "ls"]`. |
 | `ask_for_profile` | `true` | `false` after you chose "don't ask again" for the profile question at startup. |
 | `history_size` | `1000` | How many inputs the history keeps (1 to 1000000); the oldest go first. |
 
@@ -322,8 +324,9 @@ Attached old/main.rs (120 lines, 3.4 KB)
 | `/remove-model [name]` | Remove a model. |
 | `/compact [all] [focus]` | Replace all but the last 2 exchanges (`all`: everything) by a summary, to make room (see below). |
 | `/clear` | Start a new conversation. |
-| `/help [topic]` | List the commands by group. `/help COMMAND` tells more about one (every form, examples, what is saved), e.g. `/help compact`; `/help shortcuts` lists the keyboard shortcuts, `/help files` explains `@`. Tab completes the topics. |
+| `/help [topic]` | List the commands by group. `/help COMMAND` tells more about one (every form, examples, what is saved), e.g. `/help compact`; `/help shortcuts` lists the keyboard shortcuts, `/help files` explains `@`, `/help shell` the `!` commands and the shell tool. Tab completes the topics. |
 | `/exit` | Quit (Ctrl+D also works). |
+| `!command` | Run a shell command and see its output; `@output` sends it with a message (see [Shell commands](#shell-commands)). |
 
 ### Keyboard shortcuts
 
@@ -457,6 +460,71 @@ writes to stderr goes to a log file (`~/.local/state/inputoutput/mcp/<name>.log`
 not your terminal. Servers are stopped when you quit. OAuth logins (needed
 by some hosted servers) aren't supported yet; servers that take a token in
 a header work.
+
+### Shell commands
+
+**Your own commands:** a line starting with `!` runs a command and shows
+its output, without sending anything to the model. To ask about the
+output, mention `@output` in a message: it attaches the last command's
+output, like `@path` attaches a file.
+
+```
+[local] ❯ !git diff --stat
+ src/chat.rs | 42 ++++++++++++++++++++----------------
+ 1 file changed, 24 insertions(+), 18 deletions(-)
+↳ @output sends it with a message
+
+[local] ❯ Write a commit message for @output
+Attached output of git diff --stat (2 lines, 98 bytes)
+```
+
+The output is shown as it comes; Ctrl+C stops the command. If a command
+fails, the line under it shows its exit code (`↳ exit 1 · …`); the model
+always gets it with the output. `@output` is the last command's output
+until you run another one (`/clear` keeps it); Tab completes it. A file
+named `output` is `@./output`. `/save` keeps your message as typed, with
+`@output` but not the output.
+
+**Commands the model runs:** with `"shell": true` in the config, models
+get a tool to run commands themselves, e.g. to look at files, run tests
+or use git. Each command is shown before it runs:
+
+```
+[local] ❯ Do the tests pass?
+⚙ The model wants to run a command in ~/projects/app:
+  cargo test --quiet
+? Allow it? ›
+❯ Yes
+  Always allow "cargo test …" (this session)
+  No
+⚙ ran cargo test --quiet (exit 0)
+Yes, all 52 tests pass.
+```
+
+"Always allow" allows commands starting the same way (the program and its
+subcommand) until you quit. It isn't offered for commands like `rm`,
+`sudo` or `kill`. Commands that should never ask go in the config:
+
+```jsonc
+"shell": true,
+"allowed_commands": ["git status", "git diff", "git log", "ls"]
+```
+
+An entry allows commands that start with it, word by word: `"ls"` allows
+`ls -la src` but not `lsblk`. A command with `;`, `&`, `|`, `$`, `<`, `>`,
+parentheses or backticks always asks, even if it starts like an allowed
+one, so `git status; rm -rf ~` can't slip through.
+
+Commands run with `sh -c` in the folder you started the app in. They get
+no input (nothing can wait for a key or a password), stderr comes with the
+output, and pagers are turned off. A model's command stops after 2 minutes,
+and Ctrl+C stops it at once, with everything it started. The model gets
+at most 30,000 characters of output: the start and the end. Without a
+terminal (piped input), the tool is only offered if `allowed_commands` is
+set, and only those commands run. One-shot mode doesn't offer it.
+
+What a command prints goes to the model. With a cloud model, keep
+commands away from secrets and data that must stay private.
 
 ### Instructions
 

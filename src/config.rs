@@ -54,6 +54,9 @@ pub const DEFAULT_TEMPLATE: &str = r#"{
   //     "allowed_tools": ["read_text_file"]   // run without asking
   //   }
   // }
+  // Let models run shell commands; each asks first unless allowed:
+  // ,"shell": true
+  // ,"allowed_commands": ["git status", "git diff", "ls"]
 }
 "#;
 
@@ -140,6 +143,15 @@ pub struct Config {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
+    /// Let models run shell commands in the folder you started the app in.
+    /// Each command asks first, unless in "allowed_commands". Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<bool>,
+    /// Commands models may run without asking, by how they start, e.g.
+    /// "git status" or "ls" (whole words; never with ; & | $ < > or
+    /// backticks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_commands: Vec<String>,
 }
 
 /// One model you can talk to (any OpenAI-compatible API).
@@ -331,6 +343,11 @@ impl Config {
         self.history_size.unwrap_or(DEFAULT_HISTORY_SIZE)
     }
 
+    /// Whether models may run shell commands (default: no).
+    pub fn shell(&self) -> bool {
+        self.shell.unwrap_or(false)
+    }
+
     /// Whether to show tokens and speed after each answer (default: no).
     pub fn show_stats(&self) -> bool {
         self.show_stats.unwrap_or(false)
@@ -387,6 +404,7 @@ impl Config {
             ));
         }
         problems.extend(crate::mcp::problems(&self.mcp_servers));
+        problems.extend(crate::shell::problems(&self.allowed_commands));
         problems
     }
 }

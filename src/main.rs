@@ -12,6 +12,7 @@ mod markdown;
 mod mcp;
 mod resume;
 mod save;
+mod shell;
 mod sse;
 mod status;
 #[cfg(test)]
@@ -138,7 +139,8 @@ fn answer(loaded: &config::Loaded, question: &str) -> anyhow::Result<ExitCode> {
     let base = std::env::current_dir().context("could not read the current folder")?;
     let attach::Expanded {
         mut text, images, ..
-    } = attach::expand(question, &base, dirs::home_dir().as_deref()).map_err(anyhow::Error::msg)?;
+    } = attach::expand(question, &base, dirs::home_dir().as_deref(), None)
+        .map_err(anyhow::Error::msg)?;
     if !io::stdin().is_terminal() {
         let mut piped = String::new();
         io::stdin()
@@ -273,6 +275,8 @@ fn chat(loaded: &config::Loaded, start: cli::Start) -> anyhow::Result<()> {
         env_editor: input::env_editor(),
         // Local servers' messages go to a log each, not the terminal.
         mcp: mcp::Mcp::start(&rt, &config.mcp_servers, xdg::mcp_log_dir().as_deref()),
+        // Commands run in the folder the app was started in.
+        shell: shell::Shell::default(),
     };
     if terminal {
         let file = loaded

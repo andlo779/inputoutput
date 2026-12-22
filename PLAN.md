@@ -386,6 +386,22 @@ Suggested order: the rest, as the user likes.
       considered: in-app timers (only while open), OS scheduler +
       desktop notification (only on this computer), own server (too
       much work).
+- [x] Shell tool (user, 2026-12-22): the model's `run_shell_command`
+      (opt-in `"shell": true`; asks each time: Yes / Always allow the
+      program + subcommand for the session / No; `"allowed_commands"`
+      prefixes never ask, matched word by word, never with `; & | $ < > ( )`
+      or backticks; no "always" for rm, sudo, kill, shells, …) and the
+      user's `!command` (output shown live; not sent unless the user
+      writes `@output` in a message, which attaches the last command's
+      output like a file: user, 2026-12-22, sending by default was too
+      much). `src/shell.rs`: `sh -c` in
+      the start folder, stdin closed, `exec 2>&1`, no pager/password
+      prompts, own process group killed on Ctrl+C / 2 min timeout (via
+      `kill -KILL -PGID`, no unsafe), output for the model ≤ 30k chars
+      (start + last 10k). Without a terminal: only with allowed commands;
+      not in one-shot mode. Claude Code and OpenCode run git through their
+      shell tool, so this covers git too; dedicated git tools only if
+      needed.
 - [ ] Read-only built-in tools: `read_file`, `list_folder`,
       `search_files`, limited to the folder the app was started in.
       Decided 2026-12-22 (user): built-in, not MCP, for local files: that

@@ -372,8 +372,16 @@ fn suggest_in(
         return Vec::new();
     };
     if let Some((start, typed)) = mention_at_cursor(before) {
-        return attach::complete_path(typed, base, home)
+        // `@output`: the last command's output.
+        let output = (!typed.is_empty() && attach::OUTPUT_MENTION.starts_with(typed))
+            .then(|| attach::OUTPUT_MENTION.to_string());
+        return output
             .into_iter()
+            .chain(
+                attach::complete_path(typed, base, home)
+                    .into_iter()
+                    .filter(|p| p != attach::OUTPUT_MENTION),
+            )
             .map(|value| Suggestion {
                 // Go on typing after a file, not after a folder.
                 append_whitespace: !value.ends_with('/'),
@@ -708,9 +716,9 @@ mod tests {
                 ("edit-model".into(), 6, 8, false)
             ]
         );
-        assert_eq!(s("/help sh"), [("shortcuts".into(), 6, 8, false)]);
+        assert_eq!(s("/help sho"), [("shortcuts".into(), 6, 9, false)]);
         assert!(s("/help k").is_empty());
-        assert_eq!(s("/help ").len(), COMMANDS.len() + 2);
+        assert_eq!(s("/help ").len(), COMMANDS.len() + 3);
     }
 
     #[test]
@@ -737,6 +745,18 @@ mod tests {
         assert_eq!(s("explain @src/m"), [("src/main.rs".into(), 9, 14, true)]);
         assert_eq!(s("/help @my"), [("\"my notes.txt\"".into(), 7, 9, true)]);
         assert_eq!(s("@\"my n"), [("\"my notes.txt\"".into(), 1, 6, true)]);
+        // The last command's output, before files.
+        std::fs::write(dir.path().join("out.txt"), "").unwrap();
+        assert_eq!(
+            s("see @ou"),
+            [
+                ("output".into(), 5, 7, true),
+                ("out.txt".into(), 5, 7, true)
+            ]
+        );
+        // A file named "output" isn't offered twice.
+        std::fs::write(dir.path().join("output"), "").unwrap();
+        assert_eq!(s("@outp"), [("output".into(), 1, 5, true)]);
         // Not in a mention: an email address, or past the path.
         assert!(s("a@s").is_empty());
         assert!(s("@src/main.rs and").is_empty());

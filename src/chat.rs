@@ -18,6 +18,7 @@ use crate::markdown;
 use crate::mcp::{self, Approval, Mcp};
 use crate::resume::{self, Resume};
 use crate::save;
+use crate::shell::{self, Shell};
 use crate::status::{self, State};
 use crate::think::Delta;
 use crate::tools;
@@ -94,6 +95,9 @@ pub struct Session {
     /// own (`system_prompt`) until the program ends or `/instructions
     /// reset`; `/clear` keeps them. `Some("")`: none at all.
     instructions: Option<String>,
+    /// The output of the user's last `!command`, for `@output`. Kept
+    /// until the next one (also after `/clear`).
+    last_output: Option<attach::CommandOutput>,
 }
 
 /// Numbers about a reply, for `/stats`.
@@ -257,6 +261,20 @@ impl Session {
         self.typed = Some(typed.to_string());
     }
 
+    /// Keep the output of the user's `!command` for `@output`.
+    pub fn set_last_output(&mut self, command: &str, ran: &shell::Ran) {
+        self.last_output = Some(attach::CommandOutput {
+            command: shell::short(command, 200),
+            ending: ran.ending(),
+            text: ran.output_for_model(),
+        });
+    }
+
+    /// The output of the user's last `!command`.
+    pub fn last_output(&self) -> Option<&attach::CommandOutput> {
+        self.last_output.as_ref()
+    }
+
     /// The next message sent has these images (`data:` URLs).
     pub fn set_images(&mut self, images: Vec<String>) {
         self.images = images;
@@ -317,7 +335,7 @@ impl Session {
     ) -> Result<Reply, ClientError> {
         let tools = Toolset {
             definitions: tools.to_vec(),
-            mcp: None,
+            ..Toolset::default()
         };
         self.send_with(
             client,
@@ -326,14 +344,14 @@ impl Session {
             text,
             &tools,
             on_delta,
-            |_| Approval::Deny,
+            |_: &Ask| Approval::Deny,
             cancel,
         )
         .await
     }
 
-    /// `send` with MCP tools: a call of one runs only if it is allowed,
-    /// or `approve` says so (asking the user).
+    /// `send` with MCP tools and the shell: a call of one runs only if it
+    /// is allowed, or `approve` says so (asking the user).
     #[allow(clippy::too_many_arguments)]
     pub async fn send_with(
         &mut self,
@@ -343,7 +361,7 @@ impl Session {
         text: &str,
         tools: &Toolset<'_>,
         mut on_delta: impl FnMut(Delta),
-        mut approve: impl FnMut(&mcp::Request) -> Approval,
+        mut approve: impl FnMut(&Ask) -> Approval,
         cancel: impl Future<Output = ()>,
     ) -> Result<Reply, ClientError> {
         let start = self.history.len();
@@ -436,32 +454,28 @@ impl Session {
                         ..from_model(Role::Assistant, answer.text)
                     });
                     for call in &calls {
-                        let mcp_tool = tools
-                            .mcp
-                            .and_then(|mcp| Some((mcp, mcp.find(&call.function.name)?)));
-                        let done = match mcp_tool {
-                            None => tools::run(call),
-                            Some((mcp, (server, tool))) => {
-                                let request = mcp::Request {
-                                    server: &server,
-                                    tool: &tool,
-                                    arguments: &call.function.arguments,
-                                };
-                                let call = mcp_call(mcp, &request, &mut approve);
-                                match tokio::select! {
-                                    done = call => Some(done),
-                                    () = &mut cancel => None,
-                                } {
-                                    Some(done) => done,
-                                    // Stopped while it ran: the turn goes
-                                    // (a call without its result can't be
-                                    // sent again).
-                                    None => {
-                                        partial.clear();
-                                        break 'rounds None;
-                                    }
-                                }
-                            }
+                        let name = call.function.name.as_str();
+                        let arguments = call.function.arguments.as_str();
+                        let mcp_tool = tools.mcp.and_then(|mcp| Some((mcp, mcp.find(name)?)));
+                        let shell = tools.shell.filter(|_| name == shell::TOOL_NAME);
+                        let done = if let Some(access) = shell {
+                            or_cancel(shell_call(access, arguments, &mut approve), &mut cancel)
+                                .await
+                        } else if let Some((mcp, (server, tool))) = mcp_tool {
+                            let request = mcp::Request {
+                                server: &server,
+                                tool: &tool,
+                                arguments,
+                            };
+                            or_cancel(mcp_call(mcp, &request, &mut approve), &mut cancel).await
+                        } else {
+                            Some(tools::run(call))
+                        };
+                        let Some(done) = done else {
+                            // Stopped while it ran: the turn goes (a call
+                            // without its result can't be sent again).
+                            partial.clear();
+                            break 'rounds None;
                         };
                         on_delta(Delta::Tool(&done.label));
                         self.history.push(Message {
@@ -520,10 +534,23 @@ impl Session {
     }
 }
 
-/// Ask the user whether an MCP tool may run: what it is and its
+/// What the user is asked to allow.
+pub enum Ask<'a> {
+    /// A call of an MCP server's tool.
+    Mcp(&'a mcp::Request<'a>),
+    /// A shell command; `always`: what "always allow" would allow
+    /// (`None`: not offered).
+    Shell {
+        command: &'a str,
+        dir: &'a Path,
+        always: Option<&'a str>,
+    },
+}
+
+/// Ask the user whether a tool call may run: what it is and its
 /// arguments, then Yes / Always (this session) / No. Cancelled means no.
 fn ask_approval(
-    request: &mcp::Request,
+    ask: &Ask,
     view: &mut ReplyView,
     out: &mut impl Write,
     ui: &mut dyn Ui,
@@ -532,29 +559,111 @@ fn ask_approval(
     view.pause(out)?;
     let bold = console::Style::new().bold().force_styling(color);
     let dim = console::Style::new().dim().force_styling(color);
-    writeln!(
-        out,
-        "⚙ {} wants to run {}",
-        request.server,
-        bold.apply_to(request.tool)
-    )?;
-    let arguments = request.shown_arguments(12);
-    for line in arguments.lines() {
-        writeln!(out, "  {}", dim.apply_to(line))?;
-    }
+    let always = match ask {
+        Ask::Mcp(request) => {
+            writeln!(
+                out,
+                "⚙ {} wants to run {}",
+                request.server,
+                bold.apply_to(request.tool)
+            )?;
+            for line in request.shown_arguments(12).lines() {
+                writeln!(out, "  {}", dim.apply_to(line))?;
+            }
+            Some(format!("Always allow {} (this session)", request.tool))
+        }
+        Ask::Shell {
+            command,
+            dir,
+            always,
+        } => {
+            let home = dirs::home_dir();
+            writeln!(
+                out,
+                "⚙ The model wants to run a command in {}:",
+                save::shown(dir, home.as_deref())
+            )?;
+            for line in command.lines() {
+                writeln!(out, "  {}", bold.apply_to(line))?;
+            }
+            always.map(|prefix| format!("Always allow \"{prefix} …\" (this session)"))
+        }
+    };
     out.flush()?;
-    let items = [
-        "Yes".to_string(),
-        format!("Always allow {} (this session)", request.tool),
-        "No".to_string(),
-    ];
+    let mut items = vec!["Yes".to_string()];
+    items.extend(always.clone());
+    items.push("No".to_string());
     let answer = match ui.select("Allow it?", &items, 0)? {
         Some(0) => Approval::Once,
-        Some(1) => Approval::Always,
+        Some(1) if always.is_some() => Approval::Always,
         _ => Approval::Deny,
     };
     view.resume(out)?;
     Ok(answer)
+}
+
+/// `job`, unless `cancel` completes first.
+async fn or_cancel<T>(
+    job: impl Future<Output = T>,
+    cancel: &mut (impl Future<Output = ()> + Unpin),
+) -> Option<T> {
+    tokio::select! {
+        done = job => Some(done),
+        () = cancel => None,
+    }
+}
+
+/// Run the model's shell command if it is allowed or the user approves
+/// it.
+async fn shell_call(
+    access: shell::Access<'_>,
+    arguments: &str,
+    approve: &mut impl FnMut(&Ask) -> Approval,
+) -> tools::Outcome {
+    let command = match shell::command_of(arguments) {
+        Ok(command) => command,
+        Err(e) => {
+            return tools::Outcome {
+                label: "tried to run a command, without one".to_string(),
+                result: serde_json::json!({"error": e}).to_string(),
+            };
+        }
+    };
+    let shown = shell::short(&command, 60);
+    let always = shell::always_prefix(&command);
+    let allowed = access.allows(&command)
+        || match approve(&Ask::Shell {
+            command: &command,
+            dir: &access.shell.dir,
+            always: always.as_deref(),
+        }) {
+            Approval::Once => true,
+            Approval::Always => {
+                if let Some(prefix) = &always {
+                    access.shell.allow(prefix);
+                }
+                true
+            }
+            Approval::Deny => false,
+        };
+    if !allowed {
+        return tools::Outcome {
+            label: format!("not allowed: {shown}"),
+            result: serde_json::json!({"error": "The user did not allow this command."})
+                .to_string(),
+        };
+    }
+    let ran = shell::run(
+        &command,
+        &access.shell.dir,
+        Some(shell::TOOL_TIMEOUT),
+        |_| {},
+    )
+    .await;
+    tools::Outcome {
+        label: format!("ran {shown} ({})", ran.ending()),
+        result: ran.result(),
+    }
 }
 
 /// The tools offered for a reply.
@@ -564,12 +673,20 @@ pub struct Toolset<'a> {
     pub definitions: Vec<serde_json::Value>,
     /// Where calls of MCP tools go.
     pub mcp: Option<&'a Mcp>,
+    /// The shell tool, if offered.
+    pub shell: Option<shell::Access<'a>>,
 }
 
 /// The tools for `model`: none if it doesn't use tools; else the built-in
-/// ones and those of the ready MCP servers (`only_allowed`: just the ones
-/// that run without asking).
-fn toolset<'a>(model: &ModelConfig, mcp: Option<&'a Mcp>, only_allowed: bool) -> Toolset<'a> {
+/// ones, those of the ready MCP servers and the shell (if turned on).
+/// `only_allowed`: nobody can approve, so just what runs without asking
+/// (the shell only with `"allowed_commands"`).
+fn toolset<'a>(
+    model: &ModelConfig,
+    mcp: Option<&'a Mcp>,
+    shell: Option<shell::Access<'a>>,
+    only_allowed: bool,
+) -> Toolset<'a> {
     if !model.uses_tools() {
         return Toolset::default();
     }
@@ -577,18 +694,26 @@ fn toolset<'a>(model: &ModelConfig, mcp: Option<&'a Mcp>, only_allowed: bool) ->
     if let Some(mcp) = mcp {
         definitions.extend(mcp.definitions(only_allowed));
     }
-    Toolset { definitions, mcp }
+    let shell = shell.filter(|s| !only_allowed || !s.allowed.is_empty());
+    if let Some(access) = &shell {
+        definitions.push(access.definition(only_allowed));
+    }
+    Toolset {
+        definitions,
+        mcp,
+        shell,
+    }
 }
 
 /// Run an MCP tool call if it is allowed or the user approves it.
 async fn mcp_call(
     mcp: &Mcp,
     request: &mcp::Request<'_>,
-    approve: &mut impl FnMut(&mcp::Request) -> Approval,
+    approve: &mut impl FnMut(&Ask) -> Approval,
 ) -> tools::Outcome {
     let (server, tool) = (request.server, request.tool);
     let allowed = mcp.allowed(server, tool)
-        || match approve(request) {
+        || match approve(&Ask::Mcp(request)) {
             Approval::Once => true,
             Approval::Always => {
                 mcp.allow(server, tool);
@@ -711,7 +836,7 @@ pub fn answer_once(
     let mut write_err = None;
     let mut ends_with_newline = true;
     interrupts.capture();
-    let tools = toolset(model, None, true).definitions;
+    let tools = toolset(model, None, None, true).definitions;
     let result = rt.block_on(session.send(
         client,
         model,
@@ -1139,10 +1264,26 @@ pub const FILES_HELP: &str = "\
 Files:
   @path           send a file with the message, e.g. explain @src/main.rs
   @\"my notes.txt\" quotes for spaces; Tab completes paths
+  @output         the output of your last !command (/help shell)
 
 Text files go in as text; PNG, JPEG, GIF and WebP pictures go to models
 that can see. Attached files are sent again with every later message, as
 they are part of the conversation.";
+
+/// `/help shell`.
+pub const SHELL_HELP: &str = "\
+Shell commands:
+  !COMMAND        run it here and see its output, e.g. !git diff
+                  (Ctrl+C stops it); nothing goes to the model
+  @output         send the last command's output with a message,
+                  e.g. Write a commit message for @output
+
+Models can run commands too, with \"shell\": true in the config. Each
+command is shown first: Yes, Always allow (this session) or No. Commands
+starting with an entry in \"allowed_commands\" (e.g. \"git status\") run
+without asking, unless they contain ; & | $ < > or backticks. Commands run
+in the folder you started the app in, get no input and stop after 2
+minutes.";
 
 /// `/help`: the commands by group, one line each.
 pub fn help_overview() -> String {
@@ -1155,8 +1296,10 @@ pub fn help_overview() -> String {
         }
     }
     text.push_str(
-        "\n@path sends a file with the message. /exit or Ctrl+D quits.\n\
-         More: /help COMMAND (e.g. /help model), /help shortcuts, /help files",
+        "\n@path sends a file with a message. !command runs a command; @output\n\
+         sends its output.\n\
+         More: /help COMMAND (e.g. /help model), /help shortcuts, /help files,\n\
+         /help shell. /exit or Ctrl+D quits.",
     );
     text
 }
@@ -1169,6 +1312,7 @@ pub fn help_topic(topic: &str) -> Option<String> {
             return Some(SHORTCUTS_HELP.to_string());
         }
         "files" | "file" | "@" => return Some(FILES_HELP.to_string()),
+        "shell" | "!" => return Some(SHELL_HELP.to_string()),
         _ => {}
     }
     let name = match topic.as_str() {
@@ -1187,7 +1331,7 @@ pub fn help_topics() -> impl Iterator<Item = &'static str> {
     COMMANDS
         .iter()
         .map(|c| &c.name[1..])
-        .chain(["shortcuts", "files"])
+        .chain(["shortcuts", "files", "shell"])
 }
 
 /// An on/off setting with a command, saved in the config.
@@ -1337,6 +1481,9 @@ pub struct Repl<'a> {
     pub env_editor: Option<String>,
     /// The MCP servers (started before the chat).
     pub mcp: Mcp,
+    /// The shell tool's session state (where commands run, what the user
+    /// allowed).
+    pub shell: Shell,
 }
 
 impl Repl<'_> {
@@ -1434,6 +1581,11 @@ impl Repl<'_> {
                 continue;
             }
 
+            // `!command`: one line starting with `!`.
+            if let Some(command) = text.strip_prefix('!').filter(|_| !text.contains('\n')) {
+                self.run_user_command(&mut session, command.trim(), &mut out)?;
+                continue;
+            }
             match parse_command(text) {
                 Some(Command::Exit) => return Ok(()),
                 Some(Command::Clear) => {
@@ -1505,7 +1657,7 @@ impl Repl<'_> {
             text,
             files,
             images,
-        } = match attach::expand(typed, &base, home.as_deref()) {
+        } = match attach::expand(typed, &base, home.as_deref(), session.last_output()) {
             Ok(expanded) => expanded,
             Err(problem) => {
                 let hint = if self.interactive {
@@ -1525,6 +1677,65 @@ impl Repl<'_> {
         }
         session.set_images(images);
         self.reply(session, &text, out)
+    }
+
+    /// `!command`: run it in the start folder and show its output as it
+    /// comes; `@output` sends it with a message. Ctrl+C stops it.
+    fn run_user_command(
+        &mut self,
+        session: &mut Session,
+        command: &str,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if command.is_empty() {
+            return writeln!(
+                out,
+                "Type a command after !, e.g. !git status. Then @output sends its output \
+                 with a message.\n"
+            );
+        }
+        out.flush()?;
+        let dim = console::Style::new().dim().force_styling(self.color);
+        let mut write_err = None;
+        let mut ends_with_newline = true;
+        self.interrupts.capture();
+        let interrupts = &mut self.interrupts;
+        let ran = self.rt.block_on(async {
+            let run = shell::run(command, &self.shell.dir, None, |text| {
+                if write_err.is_none() && !text.is_empty() {
+                    ends_with_newline = text.ends_with('\n');
+                    write_err = write!(out, "{text}").and_then(|()| out.flush()).err();
+                }
+            });
+            or_cancel(run, &mut std::pin::pin!(interrupts.next())).await
+        });
+        self.interrupts.release();
+        if let Some(e) = write_err {
+            return Err(e);
+        }
+        if !ends_with_newline {
+            writeln!(out)?;
+        }
+        let Some(ran) = ran else {
+            // After the terminal's `^C`.
+            let newline = if self.interactive { "\n" } else { "" };
+            return writeln!(
+                out,
+                "{newline}{}\n",
+                dim.apply_to("[command stopped; nothing added]")
+            );
+        };
+        if let shell::End::Failed(_) = ran.end {
+            return writeln!(out, "Could not run it: {}\n", ran.ending());
+        }
+        session.set_last_output(command, &ran);
+        // The exit code only when it failed (the model always gets it).
+        let what = "@output sends it with a message";
+        let line = match ran.end {
+            shell::End::Exited(0) => format!("↳ {what}"),
+            _ => format!("↳ {} · {what}", ran.ending()),
+        };
+        writeln!(out, "{}\n", dim.apply_to(line))
     }
 
     /// Stream one reply to `out`; Ctrl+C stops it.
@@ -1554,7 +1765,11 @@ impl Repl<'_> {
         view.start(out)?;
         self.interrupts.capture();
         // Nobody to ask without a terminal: only tools that don't ask.
-        let tools = toolset(model, Some(&self.mcp), self.ui.is_none());
+        let shell = self.config.shell().then_some(shell::Access {
+            shell: &self.shell,
+            allowed: &self.config.allowed_commands,
+        });
+        let tools = toolset(model, Some(&self.mcp), shell, self.ui.is_none());
         let shared = std::cell::RefCell::new((view, &mut *out, None::<io::Error>));
         let ui = &mut self.ui;
         let color = self.color;
@@ -3395,7 +3610,7 @@ mod tests {
         let client = Client::new().unwrap();
         let m = model(&server.uri());
         let mcp = echo_mcp(&[]).await;
-        let tools = toolset(&m, Some(&mcp), false);
+        let tools = toolset(&m, Some(&mcp), None, false);
         assert!(
             tools
                 .definitions
@@ -3405,7 +3620,7 @@ mod tests {
         );
         // Without a terminal only allowed tools are offered.
         assert!(
-            toolset(&m, Some(&mcp), true)
+            toolset(&m, Some(&mcp), None, true)
                 .definitions
                 .iter()
                 .all(|d| d["function"]["name"] != "t__echo")
@@ -3428,7 +3643,10 @@ mod tests {
                             seen.push(t.to_string());
                         }
                     },
-                    |r| {
+                    |ask| {
+                        let Ask::Mcp(r) = ask else {
+                            panic!("not an MCP call")
+                        };
                         asked.push(format!("{}/{} {}", r.server, r.tool, r.arguments));
                         answers.pop().unwrap()
                     },
@@ -3503,7 +3721,8 @@ mod tests {
             let mut ui = ScriptedUi::new(vec![answer]);
             let mut view = ReplyView::new(false, false, false, None);
             let mut out = Vec::new();
-            let got = ask_approval(&request, &mut view, &mut out, &mut ui, false).unwrap();
+            let got =
+                ask_approval(&Ask::Mcp(&request), &mut view, &mut out, &mut ui, false).unwrap();
             assert_eq!(got, expected);
             assert_eq!(
                 String::from_utf8(out).unwrap(),
@@ -3517,6 +3736,266 @@ mod tests {
                 ui.log
             );
         }
+    }
+
+    /// A model that runs `command` with the shell tool when it has it,
+    /// then repeats what the tool said.
+    struct ShellModel {
+        command: &'static str,
+    }
+    impl Respond for ShellModel {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let offered = body["tools"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|t| t["function"]["name"] == shell::TOOL_NAME));
+            let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+            let sse = if offered && last["role"] == "user" {
+                let arguments = serde_json::json!({"command": self.command}).to_string();
+                let call = serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                    "index": 0, "id": "call_1", "type": "function",
+                    "function": {"name": shell::TOOL_NAME, "arguments": arguments}}]}}]});
+                format!("data: {call}\n\n{DONE_EVENT}")
+            } else if last["role"] == "tool" {
+                let said = last["content"].as_str().unwrap();
+                format!("{}{DONE_EVENT}", delta_event(&format!("Tool said: {said}")))
+            } else {
+                format!("{}{DONE_EVENT}", delta_event("No tool."))
+            };
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+        }
+    }
+
+    #[test]
+    fn the_shell_is_offered_only_when_turned_on_and_possible() {
+        let m = model("http://unused");
+        let shell = Shell::new(PathBuf::from("/tmp"));
+        let none: Vec<String> = Vec::new();
+        let some = vec!["git status".to_string()];
+        let names = |set: Toolset| -> Vec<String> {
+            set.definitions
+                .iter()
+                .map(|d| d["function"]["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let access = |allowed| shell::Access {
+            shell: &shell,
+            allowed,
+        };
+        assert!(!names(toolset(&m, None, None, false)).contains(&shell::TOOL_NAME.into()));
+        assert!(
+            names(toolset(&m, None, Some(access(&none)), false)).contains(&shell::TOOL_NAME.into())
+        );
+        // Nobody to ask: only with allowed commands, and the model is told.
+        assert!(
+            !names(toolset(&m, None, Some(access(&none)), true)).contains(&shell::TOOL_NAME.into())
+        );
+        let only = toolset(&m, None, Some(access(&some)), true);
+        let description = only.definitions.last().unwrap()["function"]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(description.contains("Only commands starting with one of these run: git status"));
+        // A model without tools gets none.
+        let mut no_tools = m.clone();
+        no_tools.tools = Some(false);
+        assert!(
+            toolset(&no_tools, None, Some(access(&none)), false)
+                .definitions
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_commands_run_only_when_allowed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ShellModel { command: "echo hi" })
+            .mount(&server)
+            .await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Shell::new(dir.path().to_path_buf());
+        let tools = toolset(
+            &m,
+            None,
+            Some(shell::Access {
+                shell: &shell,
+                allowed: &[],
+            }),
+            false,
+        );
+
+        let mut s = Session::new();
+        let mut asked = Vec::new();
+        let mut answers = vec![Approval::Always, Approval::Deny];
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let reply = s
+                .send_with(
+                    &client,
+                    &m,
+                    None,
+                    "say hi",
+                    &tools,
+                    |d| {
+                        if let Delta::Tool(t) = d {
+                            seen.push(t.to_string());
+                        }
+                    },
+                    |ask| {
+                        let Ask::Shell {
+                            command, always, ..
+                        } = ask
+                        else {
+                            panic!("not a shell command")
+                        };
+                        asked.push(format!("{command} / {always:?}"));
+                        answers.pop().unwrap()
+                    },
+                    std::future::pending(),
+                )
+                .await
+                .unwrap();
+            seen.push(format!("{reply:?}"));
+        }
+        assert_eq!(
+            seen,
+            [
+                "not allowed: echo hi",
+                r#"Complete("Tool said: {\"error\":\"The user did not allow this command.\"}")"#,
+                "ran echo hi (exit 0)",
+                r#"Complete("Tool said: {\"exit_code\":0,\"output\":\"hi\\n\"}")"#,
+                // "echo hi" allowed for the session: not asked again.
+                "ran echo hi (exit 0)",
+                r#"Complete("Tool said: {\"exit_code\":0,\"output\":\"hi\\n\"}")"#,
+            ]
+        );
+        assert_eq!(asked, [r#"echo hi / Some("echo hi")"#; 2]);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_reply_stops_its_command() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ShellModel {
+                command: "sleep 30",
+            })
+            .mount(&server)
+            .await;
+        let client = Client::new().unwrap();
+        let m = model(&server.uri());
+        let shell = Shell::new(std::env::temp_dir());
+        let allowed = vec!["sleep".to_string()];
+        let tools = toolset(
+            &m,
+            None,
+            Some(shell::Access {
+                shell: &shell,
+                allowed: &allowed,
+            }),
+            false,
+        );
+        let mut s = Session::new();
+        let started = std::time::Instant::now();
+        let reply = s
+            .send_with(
+                &client,
+                &m,
+                None,
+                "wait",
+                &tools,
+                |_| {},
+                |_: &Ask| panic!("allowed commands don't ask"),
+                tokio::time::sleep(std::time::Duration::from_millis(500)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, Reply::Cancelled(String::new()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // The unfinished turn is gone.
+        assert!(s.history().is_empty());
+    }
+
+    #[test]
+    fn approving_a_shell_command() {
+        let dir = PathBuf::from("/srv/project");
+        for (command, always, answer, expected) in [
+            (
+                "git status",
+                Some("git status"),
+                A::Pick(1),
+                Approval::Always,
+            ),
+            ("git status", Some("git status"), A::Pick(2), Approval::Deny),
+            // No "always" for rm: the second choice is No.
+            ("rm -rf target", None, A::Pick(1), Approval::Deny),
+            ("rm -rf target", None, A::Pick(0), Approval::Once),
+        ] {
+            let mut ui = ScriptedUi::new(vec![answer]);
+            let mut view = ReplyView::new(false, false, false, None);
+            let mut out = Vec::new();
+            let ask = Ask::Shell {
+                command,
+                dir: &dir,
+                always,
+            };
+            let got = ask_approval(&ask, &mut view, &mut out, &mut ui, false).unwrap();
+            assert_eq!(got, expected, "{command}");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("⚙ The model wants to run a command in /srv/project:\n  {command}\n")
+            );
+            let offered = ui.log.iter().any(|l| l.contains("Always allow"));
+            assert_eq!(offered, always.is_some(), "{:?}", ui.log);
+        }
+    }
+
+    #[test]
+    fn command_output_goes_only_where_asked_for() {
+        let rt = Runtime::new().unwrap();
+        let server = rt.block_on(echo_server());
+        let fx = Fixture::new(&format!(
+            r#"{{"active_model": "a", "models": [{{"name": "a", "base_url": "{}", "model": "m"}}]}}"#,
+            server.uri()
+        ));
+        let out = fx.run_plain(
+            "explain @output\n!\n!echo hello\n!printf 'no newline'; exit 2\nhi\nexplain @output\n",
+        );
+        assert!(
+            out.contains("@output: no command output yet (run one first, e.g. !git status). Nothing was sent."),
+            "{out}"
+        );
+        assert!(out.contains("Type a command after !"), "{out}");
+        assert!(
+            out.contains("hello\n↳ @output sends it with a message\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("no newline\n↳ exit 2 · @output sends it with a message\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Attached output of printf 'no newline'; exit 2 (1 line, 10 bytes)"),
+            "{out}"
+        );
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        let last = |i: usize| {
+            let body: Value = serde_json::from_slice(&requests[i].body).unwrap();
+            body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // Not sent by itself.
+        assert_eq!(last(0), "hi");
+        // Only the last command's output, where asked for.
+        assert_eq!(
+            last(1),
+            "explain @output\n\nOutput of `printf 'no newline'; exit 2` (exit 2):\n```\nno newline\n```"
+        );
+        assert_eq!(requests.len(), 2);
     }
 
     /// Send with the real tools; returns the reply and what was shown.
@@ -4114,7 +4593,11 @@ mod tests {
         assert_eq!(help_topic("/model"), help_topic("model"));
         assert_eq!(help_topic(" Model "), help_topic("model"));
         assert_eq!(help_topic("quit"), help_topic("exit"));
-        for line in SHORTCUTS_HELP.lines().chain(FILES_HELP.lines()) {
+        for line in SHORTCUTS_HELP
+            .lines()
+            .chain(FILES_HELP.lines())
+            .chain(SHELL_HELP.lines())
+        {
             assert!(line.chars().count() <= 80, "too long: {line}");
         }
         assert!(help_topic("shortcuts").unwrap().contains("Ctrl+R"));
@@ -4122,6 +4605,8 @@ mod tests {
         assert_eq!(help_topic("keys"), help_topic("shortcuts"));
         assert_eq!(help_topic("keyboard"), help_topic("shortcuts"));
         assert!(help_topic("files").unwrap().contains("@path"));
+        assert!(help_topic("shell").unwrap().contains("allowed_commands"));
+        assert_eq!(help_topic("!"), help_topic("shell"));
         assert_eq!(help_topic("nonsense"), None);
     }
 
@@ -4274,6 +4759,7 @@ mod tests {
             conversations: None,
             env_editor: None,
             mcp: Mcp::default(),
+            shell: Shell::default(),
         }
     }
 
@@ -4434,6 +4920,7 @@ mod tests {
                 conversations: Some(dir.to_path_buf()),
                 env_editor: None,
                 mcp: Mcp::default(),
+                shell: Shell::default(),
             };
             let mut out = Vec::new();
             repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
@@ -4463,6 +4950,7 @@ mod tests {
                 conversations: conversations.map(Path::to_path_buf),
                 env_editor: None,
                 mcp: Mcp::default(),
+                shell: Shell::default(),
             };
             let mut out = Vec::new();
             repl.run(PlainInput(input.as_bytes()), &mut out).unwrap();
@@ -4520,6 +5008,7 @@ mod tests {
                 conversations: None,
                 env_editor: env_editor.map(str::to_string),
                 mcp: Mcp::default(),
+                shell: Shell::default(),
             };
             let edits = std::rc::Rc::default();
             let source = Editing {
@@ -4695,6 +5184,7 @@ mod tests {
             conversations: None,
             env_editor: None,
             mcp: Mcp::default(),
+            shell: Shell::default(),
         };
         // The file gets broken by hand while the app runs.
         std::fs::write(&fx.path, "{ broken").unwrap();

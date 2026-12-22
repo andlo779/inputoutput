@@ -16,6 +16,13 @@
       "type": "string",
       "default": ""
     },
+    "allowed_commands": {
+      "description": "Commands models may run without asking, by how they start, e.g.\n\"git status\" or \"ls\" (whole words; never with ; & | $ < > or\nbackticks).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "ask_for_profile": {
       "description": "false: don't ask at startup whether to fill in a profile.",
       "type": [
@@ -82,6 +89,13 @@
     },
     "save_input_history": {
       "description": "Keep the input history across sessions. Default: true.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "shell": {
+      "description": "Let models run shell commands in the folder you started the app in.\nEach command asks first, unless in \"allowed_commands\". Default: false.",
       "type": [
         "boolean",
         "null"
